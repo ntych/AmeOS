@@ -12,6 +12,7 @@
 | `desktop/` | Компоненты и сессия AmeDE (`amede`) | Панель, часы TZif, статус FreeBSD (`mixer`, `backlight`, `ifconfig`, ACPI/RAM), Центр управления, XDG-лаунчер, уведомления, блокировка/OLED, синхронизация тем |
 | `loader/` | Интерактивное меню загрузки (`ame-loader`) | TUI-меню: выбор ядра, профили, ZFS BE, recovery и диагностика |
 | `compatibility/` | Слой совместимости (`ame-compat`) | Минимальный ABI на C/C++/Rust и x86_64 ASM |
+| `kmod/` | Загружаемые модули ядра FreeBSD на `#![no_std]` Rust | `ame_null`, `ame_backlight`, `ame_led`, `ame_coretemp` (внешние KLD `.ko` под `x86_64-unknown-none`, без правок `sys/`) |
 | `themes/` | Общая система оформления | Канонические токены `amaterasu`, `sakura`, `oled` + синхронизация `AmeDE`/`foot`/`Wayfire` |
 | `overlay/` | Системные конфиги и сервисы AmeOS поверх базы | Применяется через `apply-overlay.sh`, упаковывается при сборке |
 | `packages/` | Манифесты пакетов FreeBSD `pkg` | `desktop-amd64.pkglist`, `i18n-ja.pkglist`, `stage-desktop-packages.sh`, `install-desktop-packages.sh` |
@@ -49,6 +50,8 @@ node ameos/tests/sign-release.test.mjs
 sh ameos/scripts/check-desktop-packages.sh
 sh ameos/scripts/check-desktop-packages.sh --manifest ameos/packages/i18n-ja.pkglist
 sh ameos/ports/build-pkgs.sh --validate
+node ameos/tests/kmod.test.mjs
+cargo test --manifest-path ameos/kmod/Cargo.toml
 cargo test --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader
 cargo test --manifest-path ameos/Cargo.toml -p amede --no-default-features
 ```

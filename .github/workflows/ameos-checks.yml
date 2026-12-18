@@ -77,6 +77,11 @@ jobs:
         run: |
           sh -n ameos/scripts/build-loader.sh
           sh ameos/scripts/build-loader.sh --plan
+      - name: Check Rust KLD driver build plan and scripts
+        run: |
+          sh -n ameos/kmod/build-kmod.sh
+          sh ameos/kmod/build-kmod.sh --plan
+          node ameos/tests/kmod.test.mjs
 
   rust-workspace:
     name: Rust workspace (ame-gfx, ame-compat, ame-loader, amede)
@@ -86,13 +91,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-          targets: x86_64-unknown-freebsd
-      - name: Check Rust formatting (workspace)
-        run: cargo fmt --manifest-path ameos/Cargo.toml --all -- --check
+          targets: x86_64-unknown-freebsd, x86_64-unknown-none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check Rust formatting (workspace & kmod)
+        run: |
+          cargo fmt --manifest-path ameos/Cargo.toml --all -- --check
+          cargo fmt --manifest-path ameos/kmod/Cargo.toml --all -- --check
       - name: Unit tests (ame-gfx, ame-compat, ame-loader)
         run: cargo test --locked --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-compat -p ame-loader
       - name: Unit tests (amede headless)
         run: cargo test --locked --manifest-path ameos/Cargo.toml -p amede --no-default-features
+      - name: Unit tests, clippy, and ELF64 ABI verification (Rust KLD drivers)
+        env:
+          AMEOS_REQUIRE_KMOD_ELF: '1'
+        run: |
+          cargo test --manifest-path ameos/kmod/Cargo.toml
+          cargo clippy --manifest-path ameos/kmod/Cargo.toml --all-targets -- -D warnings
+          node ameos/tests/kmod.test.mjs
       - name: Clippy (host)
         run: |
           cargo clippy --locked --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-compat -p ame-loader --all-targets -- -D warnings
