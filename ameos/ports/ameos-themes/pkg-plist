@@ -1,0 +1,3 @@
+@(root,wheel,0644) share/ameos/themes/amaterasu.theme
+@(root,wheel,0644) share/ameos/themes/oled.theme
+@(root,wheel,0644) share/ameos/themes/sakura.theme

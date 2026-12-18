@@ -1,0 +1,9 @@
+@(root,wheel,0755) bin/amede
+@(root,wheel,0755) bin/amede-session
+@(root,wheel,0755) bin/ame-notify
+@(root,wheel,0755) bin/ame-theme
+@(root,wheel,0755) bin/ame-locale
+@(root,wheel,0755) bin/ameos-setup-user
+@(root,wheel,0644) share/wayland-sessions/amede.desktop
+@(root,wheel,0644) /etc/xdg/wayfire/wayfire-amede.ini
+@(root,wheel,0644) /etc/xdg/foot/foot.ini

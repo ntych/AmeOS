@@ -1,0 +1,20 @@
+name: "ameos-desktop"
+version: "@PKG_VERSION@"
+origin: "x11/ameos-desktop"
+comment: "AmeDE desktop shell, Wayfire session, and user CLI tools"
+desc: "AmeOS desktop environment (AmeDE) with Wayfire session launcher, notification CLI, theme/locale sync tools, and first-run onboarding wizard."
+maintainer: "ameos-dev@local"
+www: "https://github.com/ntych/AmeOS"
+abi: "@PKG_ABI@"
+prefix: "/usr/local"
+licenses: ["BSD2CLAUSE"]
+licenselogic: "single"
+categories: ["x11"]
+deps: {
+  ameos-themes: { origin: "x11-themes/ameos-themes", version: "@PKG_VERSION@" }
+  wayfire: { origin: "x11-wm/wayfire", version: "0" }
+  foot: { origin: "x11/foot", version: "0" }
+  seatd: { origin: "sysutils/seatd", version: "0" }
+  dejavu: { origin: "x11-fonts/dejavu", version: "0" }
+  liberation-fonts-ttf: { origin: "x11-fonts/liberation-fonts-ttf", version: "0" }
+}
