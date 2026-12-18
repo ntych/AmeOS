@@ -1,0 +1,117 @@
+name: Build AmeOS FreeBSD Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      freebsd_release:
+        description: 'FreeBSD VM release (vmactions/freebsd-vm)'
+        required: true
+        default: '15.0'
+        type: choice
+        options:
+          - '15.0'
+          - '14.2'
+      pkg_version:
+        description: 'Optional FreeBSD pkg version override (no dashes; empty uses profile default)'
+        required: false
+        default: ''
+        type: string
+      run_rust_tests:
+        description: 'Run native FreeBSD Rust unit tests before packaging'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-freebsd-pkgs:
+    name: Build FreeBSD binaries, overlay & .pkg repo (FreeBSD ${{ inputs.freebsd_release }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sparse checkout ameos/ and sys/conf (for newvers.sh)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ameos
+            sys/conf
+          sparse-checkout-cone-mode: true
+
+      - name: Capture build commit metadata
+        run: |
+          echo "AMEOS_COMMIT=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build native FreeBSD binaries, .pkg repository, and overlay tarball
+        uses: vmactions/freebsd-vm@v1
+        env:
+          PKG_VERSION: ${{ inputs.pkg_version }}
+          RUN_RUST_TESTS: ${{ inputs.run_rust_tests }}
+        with:
+          release: ${{ inputs.freebsd_release }}
+          usesh: true
+          mem: 4G
+          cpu: 2
+          envs: 'AMEOS_COMMIT PKG_VERSION RUN_RUST_TESTS'
+          prepare: |
+            pkg install -y rust
+          run: |
+            set -eu
+            export LC_ALL=C
+
+            out="$PWD/_ci_artifacts"
+            overlay_dir="$out/overlay_root"
+            rm -rf "$out"
+            mkdir -p "$out/bin" "$overlay_dir"
+
+            if [ "$RUN_RUST_TESTS" = true ]; then
+              cargo test --locked --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader
+              cargo test --locked --manifest-path ameos/Cargo.toml -p amede --no-default-features
+            fi
+
+            sh ameos/scripts/apply-overlay.sh \
+              --profile desktop-amd64 \
+              --destdir "$overlay_dir" \
+              --commit "${AMEOS_COMMIT:-unknown}"
+
+            sh ameos/scripts/build-loader.sh --destdir "$overlay_dir"
+            sh ameos/scripts/build-desktop.sh --destdir "$overlay_dir"
+
+            cp ameos/target/release/ame-loader "$out/bin/ame-loader"
+            cp ameos/target/release/amede "$out/bin/amede"
+            chmod 0755 "$out/bin/ame-loader" "$out/bin/amede"
+
+            major=$(freebsd-version -u | cut -d. -f1)
+            pkg_abi="FreeBSD:${major}:amd64"
+
+            set -- sh ameos/ports/build-pkgs.sh \
+              --build --pkg-repo \
+              --outdir "$out/pkgs" \
+              --abi "$pkg_abi" \
+              --loader-bin "$out/bin/ame-loader" \
+              --desktop-bin "$out/bin/amede"
+            if [ -n "${PKG_VERSION:-}" ]; then
+              set -- "$@" --version "$PKG_VERSION"
+            fi
+            "$@"
+
+            tar -cf "$out/ameos-desktop-overlay.tar" -C "$overlay_dir" .
+            rm -rf "$overlay_dir" "$out/pkgs/stage" ameos/target
+
+            (
+              cd "$out"
+              sha256 -r bin/ame-loader bin/amede ameos-desktop-overlay.tar pkgs/packages/*.pkg > SHA256SUMS
+              cat SHA256SUMS
+            )
+
+      - name: Upload FreeBSD binaries, overlay, and .pkg repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: ameos-freebsd-${{ inputs.freebsd_release }}-pkgs
+          path: |
+            _ci_artifacts/bin/
+            _ci_artifacts/ameos-desktop-overlay.tar
+            _ci_artifacts/pkgs/packages/
+            _ci_artifacts/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

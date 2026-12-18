@@ -28,6 +28,7 @@ and filters desktop-only files based on the selected build profile.
 | `etc/rc.d/ame-loader` | All | `rc.d` service script for the interactive `ame-loader` boot menu |
 | `usr/local/sbin/ame-be` | All | Safe ZFS Boot Environment snapshot/rollback/prune wrapper around `bectl(8)` (kept identical to `ameos/scripts/ame-be`) |
 | `usr/local/bin/ame-net` | All | FreeBSD network, DHCP, DNS, and safe `wpa_supplicant` Wi-Fi CLI (kept identical to `ameos/scripts/ame-net`) |
+| `usr/local/bin/ame-update` | All | Safe transactional FreeBSD `pkg upgrade` + automatic pre-update ZFS BE snapshot/rollback & `signify` verifier (kept identical to `ameos/scripts/ame-update`) |
 | `usr/local/bin/ameos-hw-report` | All | Redacted Markdown hardware validation report collector (kept identical to `ameos/scripts/ameos-hw-report`) |
 | `usr/local/sbin/ame-loader` | Built separately | **Not stored in git**: compile & install on FreeBSD via `sh ameos/scripts/build-loader.sh --destdir <root>` |
 | `etc/pkg/AmeOS.conf` | `WITH_PACKAGES=yes` only | Official FreeBSD `pkg` repository configuration for desktop profiles |

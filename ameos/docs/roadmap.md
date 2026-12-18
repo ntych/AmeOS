@@ -56,10 +56,12 @@
 - [x] Единая система тем `ameos/themes/` (`Amaterasu`/`Sakura`/`OLED`) с автосинхронизацией `AmeDE`, `foot` и `Wayfire` (`ame-theme`).
 - [x] Локализация RU/EN/JA: раскладка `us,ru` (`Alt+Shift`) в Wayfire, `ame-locale`, безопасная загрузка `locale.env` и `fcitx5` в `amede-session`, манифест японских шрифтов и IME `ameos/packages/i18n-ja.pkglist`.
 - [x] Мастер первичной настройки пользователя `ameos-setup-user` (группа `video` для DRM/Wayfire, тема, раскладка, код блокировки).
-- [x] Нативные рецепты FreeBSD `.pkg` (`ameos/ports/build-pkgs.sh` для `ameos-themes`, `ameos-loader`, `ameos-desktop`).
-- [x] Подпись контрольных сумм релизов через `signify(1)` (`sign-release.sh` + `--sign-key` в `build-release.sh`), помощник ZFS Boot Environment `ame-be` и сборщик отчётов оборудования `ameos-hw-report`.
-- [x] Центр управления `AmeDE` (регулировка громкости, шкала ОЗУ, аптайм, быстрые действия) + утилиты `ame-display` (мультимониторность/дробный масштаб) и `ame-net` (FreeBSD Wi-Fi/DHCP/DNS).
-- [ ] Проверка сна/возобновления и публикация матрицы проверенного физического оборудования (см. [руководство](hardware-validation-guide.md)).
+- [x] Нативные рецепты FreeBSD `.pkg` (`ameos/ports/build-pkgs.sh` для `ameos-themes`, `ameos-base`, `ameos-loader`, `ameos-desktop` + workflow `build-ameos-pkgs.yml` на `vmactions/freebsd-vm`).
+- [x] Подпись контрольных сумм релизов через `signify(1)` (`sign-release.sh` + `--sign-key` в `build-release.sh`), помощник ZFS Boot Environment `ame-be`, менеджер транзакционных обновлений/отката `ame-update` и сборщик отчётов оборудования `ameos-hw-report`.
+- [x] Центр управления `AmeDE` (регулировка громкости и яркости `backlight(8)`, шкала ОЗУ, аптайм, быстрые действия), динамический XDG `.desktop`-лаунчер + утилиты `ame-display` (мультимониторность/дробный масштаб) и `ame-net` (FreeBSD Wi-Fi/DHCP/DNS).
+- [x] Воспроизводимый протокол установки, обновления и отката ([update-rollback.md](update-rollback.md)) и таблица матрицы оборудования с регламентом ACPI S3 ([hardware-matrix.md](hardware-matrix.md)).
+- [ ] Полевые прогоны на физических ПК/ноутбуках с заполнением строк в [матрице проверенного оборудования](hardware-matrix.md) (по [руководству](hardware-validation-guide.md)).
 
-Критерий: опубликована матрица проверенного оборудования и воспроизводимый
-протокол установки, обновления и отката. Даты релизов пока не назначены.
+Критерий: опубликованы воспроизводимый протокол установки/обновления/отката и
+матрица проверенного оборудования (программная часть этапа завершена; осталось
+добавить отчёты прогонов на физическом железе). Даты релизов пока не назначены.
