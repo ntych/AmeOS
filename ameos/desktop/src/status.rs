@@ -42,11 +42,29 @@ pub struct BatteryInfo {
     pub charging: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryInfo {
+    pub used_mib: u64,
+    pub total_mib: u64,
+}
+
+impl MemoryInfo {
+    pub fn percent(self) -> u8 {
+        if self.total_mib == 0 {
+            return 0;
+        }
+        ((self.used_mib.saturating_mul(100)) / self.total_mib).min(100) as u8
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemStatus {
     pub audio: Option<AudioInfo>,
     pub network: Option<NetworkInfo>,
     pub battery: Option<BatteryInfo>,
+    pub memory: Option<MemoryInfo>,
+    pub uptime_secs: Option<u64>,
+    pub os_name: Option<String>,
     refreshed_at: Option<Instant>,
 }
 
@@ -56,6 +74,9 @@ impl SystemStatus {
             audio: None,
             network: None,
             battery: None,
+            memory: None,
+            uptime_secs: None,
+            os_name: None,
             refreshed_at: None,
         }
     }
@@ -76,6 +97,12 @@ impl SystemStatus {
                 percent: 86,
                 charging: false,
             }),
+            memory: Some(MemoryInfo {
+                used_mib: 2458,
+                total_mib: 16384,
+            }),
+            uptime_secs: Some(9300),
+            os_name: Some("AmeOS 0.3-dev".into()),
             refreshed_at: Some(now),
         }
     }
@@ -92,6 +119,9 @@ impl SystemStatus {
             status.audio = freebsd::audio();
             status.network = freebsd::network();
             status.battery = freebsd::battery();
+            status.memory = freebsd::memory();
+            status.uptime_secs = freebsd::uptime_secs();
+            status.os_name = freebsd::os_name();
         }
         status
     }
@@ -122,7 +152,10 @@ impl SystemStatus {
     fn apply_probe(&mut self, fresh: Self) -> bool {
         let changed = self.audio != fresh.audio
             || self.network != fresh.network
-            || self.battery != fresh.battery;
+            || self.battery != fresh.battery
+            || self.memory != fresh.memory
+            || self.uptime_secs != fresh.uptime_secs
+            || self.os_name != fresh.os_name;
         *self = fresh;
         changed
     }
@@ -348,6 +381,87 @@ pub fn parse_freebsd_battery(life_out: &str, state_out: &str) -> Option<BatteryI
     })
 }
 
+/// Computes used and total RAM in MiB from FreeBSD `hw.physmem`, `hw.pagesize`,
+/// and `vm.stats.vm.{v_free_count,v_inactive_count,v_cache_count}`.
+#[cfg_attr(not(any(target_os = "freebsd", test)), allow(dead_code))]
+pub fn parse_freebsd_memory(
+    physmem_out: &str,
+    pagesize_out: &str,
+    free_out: &str,
+    inactive_out: &str,
+    cache_out: Option<&str>,
+) -> Option<MemoryInfo> {
+    let total_bytes = physmem_out.trim().parse::<u64>().ok()?;
+    let page_size = pagesize_out.trim().parse::<u64>().ok()?;
+    if total_bytes == 0 || page_size == 0 {
+        return None;
+    }
+    let free_pages = free_out.trim().parse::<u64>().ok()?;
+    let inactive_pages = inactive_out.trim().parse::<u64>().ok()?;
+    let cache_pages = cache_out
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let avail_bytes = free_pages
+        .saturating_add(inactive_pages)
+        .saturating_add(cache_pages)
+        .saturating_mul(page_size);
+    let used_bytes = total_bytes.saturating_sub(avail_bytes);
+    let total_mib = (total_bytes / (1024 * 1024)).max(1);
+    let used_mib = (used_bytes / (1024 * 1024)).min(total_mib);
+    Some(MemoryInfo {
+        used_mib,
+        total_mib,
+    })
+}
+
+/// Parses FreeBSD `sysctl -n kern.boottime` (`{ sec = 1766000000, usec = ... }`)
+/// and returns elapsed uptime in seconds.
+#[cfg_attr(not(any(target_os = "freebsd", test)), allow(dead_code))]
+pub fn parse_freebsd_boottime(boottime_out: &str, now_secs: u64) -> Option<u64> {
+    let after_sec = boottime_out.split("sec =").nth(1)?;
+    let num = after_sec.split([',', '}']).next()?.trim();
+    let boot_secs = num.parse::<u64>().ok()?;
+    if boot_secs == 0 || boot_secs > now_secs {
+        return None;
+    }
+    Some(now_secs - boot_secs)
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let total_mins = secs / 60;
+    let days = total_mins / (24 * 60);
+    let hours = (total_mins / 60) % 24;
+    let mins = total_mins % 60;
+    if days > 0 {
+        format!("{days}д {hours}ч")
+    } else if hours > 0 {
+        format!("{hours}ч {mins}м")
+    } else {
+        format!("{mins}м")
+    }
+}
+
+/// Parses `PRETTY_NAME=` from an `os-release` file without shell evaluation.
+#[cfg_attr(not(any(target_os = "freebsd", test)), allow(dead_code))]
+pub fn parse_os_pretty_name(content: &str) -> Option<String> {
+    for raw in content.lines() {
+        let line = raw.trim();
+        let Some(val) = line.strip_prefix("PRETTY_NAME=") else {
+            continue;
+        };
+        let cleaned = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(val)
+            .trim();
+        if !cleaned.is_empty() && !cleaned.chars().any(char::is_control) {
+            return Some(cleaned.to_owned());
+        }
+    }
+    None
+}
+
 #[cfg_attr(not(feature = "window"), allow(dead_code))]
 pub fn adjust_volume(delta_percent: i8, device: MixerDevice) -> Option<AudioInfo> {
     #[cfg(target_os = "freebsd")]
@@ -460,6 +574,29 @@ mod freebsd {
         let life = read("sysctl", &["-n", "hw.acpi.battery.life"])?;
         let state = read("sysctl", &["-n", "hw.acpi.battery.state"])?;
         parse_freebsd_battery(&life, &state)
+    }
+
+    pub(super) fn memory() -> Option<MemoryInfo> {
+        let physmem = read("sysctl", &["-n", "hw.physmem"])?;
+        let pagesize = read("sysctl", &["-n", "hw.pagesize"])?;
+        let free = read("sysctl", &["-n", "vm.stats.vm.v_free_count"])?;
+        let inactive = read("sysctl", &["-n", "vm.stats.vm.v_inactive_count"])?;
+        let cache = read("sysctl", &["-n", "vm.stats.vm.v_cache_count"]);
+        parse_freebsd_memory(&physmem, &pagesize, &free, &inactive, cache.as_deref())
+    }
+
+    pub(super) fn uptime_secs() -> Option<u64> {
+        let boottime = read("sysctl", &["-n", "kern.boottime"])?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        parse_freebsd_boottime(&boottime, now)
+    }
+
+    pub(super) fn os_name() -> Option<String> {
+        let content = std::fs::read_to_string("/etc/os-release").ok()?;
+        parse_os_pretty_name(&content)
     }
 
     pub(super) fn set_mixer(control: &str, device: MixerDevice) -> Option<AudioInfo> {
@@ -685,13 +822,59 @@ mod tests {
     #[test]
     fn compact_label_orders_available_readings_without_extra_separators() {
         let now = Instant::now();
-        let mut status = SystemStatus::sample(now);
+        let status = SystemStatus::sample(now);
         assert_eq!(status.refreshed_at, Some(now));
         assert_eq!(status.network, network("wlan0", true, true));
+        assert_eq!(status.memory.map(MemoryInfo::percent), Some(15));
+        assert_eq!(
+            status.uptime_secs.map(format_uptime).as_deref(),
+            Some("2ч 35м")
+        );
+        assert_eq!(status.os_name.as_deref(), Some("AmeOS 0.3-dev"));
         assert_eq!(
             status.compact_label().as_deref(),
             Some("Wi-Fi · Зв. 75% · 86%")
         );
+    }
+
+    #[test]
+    fn memory_boottime_and_os_release_parsers_handle_freebsd_formats() {
+        // 16 GiB total, 4 KiB pages, 12 GiB free + 1 GiB inactive + 0.5 GiB cache -> 2.5 GiB used
+        let total = 16u64 * 1024 * 1024 * 1024;
+        let page = 4096u64;
+        let free = (12u64 * 1024 * 1024 * 1024) / page;
+        let inact = (1024u64 * 1024 * 1024) / page;
+        let cache = (512u64 * 1024 * 1024) / page;
+        let mem = parse_freebsd_memory(
+            &total.to_string(),
+            &page.to_string(),
+            &free.to_string(),
+            &inact.to_string(),
+            Some(&cache.to_string()),
+        )
+        .unwrap();
+        assert_eq!(mem.total_mib, 16384);
+        assert_eq!(mem.used_mib, 2560);
+        assert_eq!(mem.percent(), 15);
+        assert_eq!(parse_freebsd_memory("0", "4096", "0", "0", None), None);
+
+        let raw = "{ sec = 1766000000, usec = 123456 } Thu Dec 18 10:00:00 2026\n";
+        assert_eq!(parse_freebsd_boottime(raw, 1766009300), Some(9300));
+        assert_eq!(parse_freebsd_boottime(raw, 1765000000), None);
+        assert_eq!(format_uptime(45), "0м");
+        assert_eq!(format_uptime(3600 * 50 + 600), "2д 2ч");
+
+        let osr = "NAME=\"AmeOS\"\nPRETTY_NAME=\"AmeOS 0.3-dev (Desktop)\"\n";
+        assert_eq!(
+            parse_os_pretty_name(osr).as_deref(),
+            Some("AmeOS 0.3-dev (Desktop)")
+        );
+    }
+
+    #[test]
+    fn compact_label_formats_wired_muted_and_charging() {
+        let now = Instant::now();
+        let mut status = SystemStatus::sample(now);
         status.network = network("em0", true, false);
         status.audio.as_mut().unwrap().muted = true;
         status.battery.as_mut().unwrap().charging = true;
