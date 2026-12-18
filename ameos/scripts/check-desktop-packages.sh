@@ -29,7 +29,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     ''|[[:space:]]*|'#'*) continue ;;
     esac
     case "$line" in
-    *[!A-Za-z0-9+_.-]*) fail "invalid package name: $line" ;;
+    -*|*[!A-Za-z0-9+_.-]*) fail "invalid package name: $line" ;;
     esac
     count=$((count + 1))
 done < "$manifest"

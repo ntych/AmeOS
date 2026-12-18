@@ -1,12 +1,16 @@
 # AmeOS desktop package manifest
 #
-# This is an explicit install plan for a prepared FreeBSD desktop system.
-# It is intentionally not consumed by build-release.sh yet: release builds
-# remain offline and do not resolve package names from the network.
+# Consumed by:
+#   - ameos/scripts/check-desktop-packages.sh   (manifest validation)
+#   - ameos/scripts/stage-desktop-packages.sh   (offline repo staging during desktop release builds)
+#   - ameos/scripts/install-desktop-packages.sh (online or offline package installation)
+#
+# Console profiles never use this manifest and remain strictly offline and package-free.
 
-# Wayland compositor and session
+# Wayland compositor, seat management and session
 wayfire
 wayland
+seatd
 libxkbcommon
 
 # Rendering and X11 compatibility

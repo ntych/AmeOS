@@ -178,6 +178,26 @@ sh ameos/scripts/check-native.sh --workdir /var/tmp/ameos-native-001
 нужно добавить до публичного распространения. Для строгой воспроизводимости
 ещё предстоит сравнить две сборки и зафиксировать версию хоста/toolchain.
 
+## Профиль `desktop-amd64` и автоматическая интеграция пакетов
+
+Для сборки desktop-образа с Wayfire, шрифтами, терминалом и хуком автоустановки
+`bsdinstall` (`/usr/libexec/bsdinstall/local.post-configure`):
+
+```sh
+# Полная сборка desktop-образа со staging офлайн-репозитория пакетов
+sh ameos/scripts/build-release.sh --profile desktop-amd64 --jobs 4 --workdir /var/tmp/ameos-desktop-001
+
+# То же самое + автоматическая сборка и включение бинарников ame-loader и amede (требует cargo)
+sh ameos/scripts/build-release.sh --profile desktop-amd64 --with-rust-bins --jobs 4 --workdir /var/tmp/ameos-desktop-002
+
+# Полностью офлайн-сборка из заранее скачанного репозитория или без .pkg внутри ISO
+sh ameos/scripts/build-release.sh --profile desktop-amd64 --packages-dir /var/tmp/ameos-pkgs --workdir /var/tmp/ameos-desktop-003
+sh ameos/scripts/build-release.sh --profile desktop-amd64 --no-stage-packages --workdir /var/tmp/ameos-desktop-004
+```
+
+Подробности манифеста и post-install механизма описаны в
+[ameos/packages/README.md](../packages/README.md).
+
 ## Загрузочная проверка
 
 Проверяйте носители в отдельной VM с пустым виртуальным диском:

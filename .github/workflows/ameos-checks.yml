@@ -35,8 +35,13 @@ jobs:
         run: node ameos/tests/amede-session.test.mjs
       - name: Check desktop package manifest
         run: sh ameos/scripts/check-desktop-packages.sh
-      - name: Check desktop package installer plan
-        run: sh ameos/scripts/install-desktop-packages.sh --dry-run
+      - name: Check desktop package staging and build plans
+        run: |
+          sh ameos/scripts/stage-desktop-packages.sh --plan
+          sh ameos/scripts/install-desktop-packages.sh --dry-run
+          sh ameos/scripts/build-desktop.sh --plan
+      - name: Check desktop package integration and bsdinstall hook
+        run: node ameos/tests/desktop-packages.test.mjs
       - name: Check ame-loader rc.d script syntax
         run: sh -n ameos/overlay/etc/rc.d/ame-loader
       - name: Check ame-loader build script

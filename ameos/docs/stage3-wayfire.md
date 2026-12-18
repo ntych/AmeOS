@@ -144,9 +144,23 @@ startx amede-session
 
 ## Интеграция в build-release.sh
 
-desktop-профиль пока не ставит Wayfire-пакеты автоматически. Нужна отдельная
-работа над `release_make()` логикой pkg или post-install скриптом образа.
-Временно пользователь устанавливает `pkg install wayfire mesa-libs xwayland foot`
-на готовой системе.
+Профиль `desktop-amd64` автоматически интегрирует пакеты и desktop-окружение
+при сборке образа:
+
+1. `ameos/scripts/stage-desktop-packages.sh` скачивает `pkg`, пакеты из
+   `ameos/packages/desktop-amd64.pkglist` (включая `wayfire`, `seatd`,
+   `mesa-libs`, `xwayland`, `foot`, шрифты) и все зависимости в изолированный
+   офлайн-репозиторий (можно заранее подготовить и передать через `--packages-dir`
+   либо пропустить через `--no-stage-packages`).
+2. `ameos/scripts/build-release.sh` встраивает `overlay.tar`, офлайн-репозиторий
+   в `/usr/ameos/packages/`, установщик и хук `bsdinstall`
+   `/usr/libexec/bsdinstall/local.post-configure` прямо в `disc1.iso` и
+   `memstick.img` (с записями `METALOG` под `NO_ROOT`).
+3. При установке с ISO/USB `bsdinstall` автоматически запускает
+   `local.post-configure`, применяет overlay, разворачивает `pkg` и все
+   desktop-пакеты в целевой корень без сети и включает `seatd` через
+   `/etc/rc.conf.d/seatd`.
+4. При передаче `--with-rust-bins` в `overlay.tar` также автоматически
+   компилируются и добавляются `ame-loader` и `amede` (`build-desktop.sh`).
 
 На FreeBSD-хосте с GPU остаётся обязательная проверка compositor и AmeDE.

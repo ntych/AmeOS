@@ -85,11 +85,24 @@ try {
   git('add', '.');
   git('commit', '-qm', 'fixture base');
   const base = git('rev-parse', 'HEAD');
-  for (const relative of ['scripts/build-release.sh', 'scripts/apply-overlay.sh',
+  for (const relative of ['.gitattributes', 'scripts/build-release.sh', 'scripts/apply-overlay.sh',
+    'scripts/stage-desktop-packages.sh', 'scripts/install-desktop-packages.sh',
+    'scripts/bsdinstall-post-configure.sh', 'scripts/build-loader.sh',
+    'scripts/build-desktop.sh',
     'profiles/base-amd64.conf', 'profiles/base-amd64.src.conf',
     'profiles/compact-amd64.conf', 'profiles/compact-amd64.src.conf',
-    'overlay/README.md', 'overlay/etc/os-release']) {
-    write(`ameos/${relative}`, fs.readFileSync(path.join(source, relative), 'utf8'));
+    'profiles/desktop-amd64.conf', 'profiles/desktop-amd64.src.conf',
+    'packages/desktop-amd64.pkglist',
+    'overlay/README.md', 'overlay/etc/os-release', 'overlay/etc/pkg/AmeOS.conf',
+    'overlay/etc/xdg/wayfire/wayfire-amede.ini',
+    'overlay/usr/local/bin/amede-session',
+    'overlay/usr/local/share/wayland-sessions/amede.desktop']) {
+    let content = fs.readFileSync(path.join(source, relative), 'utf8');
+    // Windows NTFS forbids ':' in directory names; keep real FreeBSD:16:amd64 on POSIX.
+    if (process.platform === 'win32' && relative === 'profiles/desktop-amd64.conf') {
+      content = content.replace('FreeBSD:16:amd64', 'FreeBSD-16-amd64');
+    }
+    write(`ameos/${relative}`, content);
   }
   write('ameos/base-revision', `${base}\n`);
   git('add', '.');
@@ -181,13 +194,22 @@ try {
     tool(name, 'echo fixture-checksum');
   }
   tool('make', `
+# Support make -V .OBJDIR query cleanly without logging it as a build stage.
+prev=
+for arg do
+  if [ "$prev" = -V ] && [ "$arg" = .OBJDIR ]; then
+    printf '%s/release\\n' "$MAKEOBJDIRPREFIX"
+    exit 0
+  fi
+  prev=$arg
+done
 printf '%s|%s|%s|%s\\n' "$*" "$MAKEOBJDIRPREFIX" "\${MAKEFLAGS-unset}" "$SOURCE_DATE_EPOCH" >> "$AMEOS_TEST_CALLS"
 stage=
 dest=
 release=
 for arg do
   case "$arg" in
-  buildworld|buildkernel|release|install) stage=$arg ;;
+  buildworld|buildkernel|obj|disc1|release|install) stage=$arg ;;
   DESTDIR=*) dest=\${arg#DESTDIR=} ;;
   OSRELEASE=*) release=\${arg#OSRELEASE=} ;;
   esac
@@ -196,10 +218,77 @@ if [ "$stage" = "\${AMEOS_TEST_FAIL_STAGE-}" ]; then
   echo "simulated $stage failure" >&2
   exit 17
 fi
+if [ "$stage" = obj ]; then
+  mkdir -p "$MAKEOBJDIRPREFIX/release"
+fi
+if [ "$stage" = disc1 ]; then
+  mkdir -p "$MAKEOBJDIRPREFIX/release/disc1/usr/libexec/bsdinstall"
+  printf '#mtree 2.0\\n./usr type=dir uname=root gname=wheel mode=0755\\n' > "$MAKEOBJDIRPREFIX/release/disc1/METALOG"
+fi
 if [ "$stage" = install ] && [ "\${AMEOS_TEST_NO_MEDIA-}" != yes ]; then
   printf 'fixture ISO\\n' > "$dest/$release-disc1.iso"
   printf 'fixture USB\\n' > "$dest/$release-memstick.img"
 fi`);
+  tool('mtree', `
+if [ "\${1:-}" = -c ]; then
+  printf '. type=dir mode=0755\\n./overlay.tar type=file mode=0644 size=128\\n./profile.env type=file mode=0644 size=64\\n'
+else
+  cat
+fi`);
+  tool('pkg', `
+if [ "\${1:-}" = -N ]; then
+  if [ "\${AMEOS_TEST_PKG_UNBOOTSTRAPPED:-no}" = yes ]; then exit 1; fi
+  exit 0
+fi
+printf '%s\\n' "$*" >> "\${AMEOS_TEST_PKG_CALLS:-/dev/null}"
+out_dir=
+subcmd=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+  -o) shift 2 ;;
+  update|fetch|rquery|repo|install) subcmd=$1; shift; break ;;
+  *) shift ;;
+  esac
+done
+case "$subcmd" in
+fetch)
+  after_dd=no
+  while [ "$#" -gt 0 ]; do
+    if [ "$after_dd" = no ]; then
+      case "$1" in
+      --) after_dd=yes; shift; continue ;;
+      -o) out_dir=$2; shift 2; continue ;;
+      -*) shift; continue ;;
+      esac
+    fi
+    mkdir -p "$out_dir/All/Hashed"
+    if [ "$1" = pkg ]; then
+      printf 'fake-pkg\\n' > "$out_dir/All/Hashed/pkg-2.9.4~2\\$xgeu1xbn.pkg"
+    else
+      printf 'fake-%s\\n' "$1" > "$out_dir/All/Hashed/$1-1.0~abcd1234.pkg"
+    fi
+    shift
+  done
+  ;;
+rquery) echo "pkg-2.9.4" ;;
+repo) mkdir -p "$1"; printf 'catalog\\n' > "$1/packagesite.pkg" ;;
+install) exit 0 ;;
+esac`);
+  tool('cargo', `
+printf '%s\\n' "$*" >> "\${AMEOS_TEST_CARGO_CALLS:-/dev/null}"
+manifest=
+pkg=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+  --manifest-path) manifest=$2; shift 2 ;;
+  -p) pkg=$2; shift 2 ;;
+  *) shift ;;
+  esac
+done
+target_dir="$(dirname "$manifest")/target/release"
+mkdir -p "$target_dir"
+printf 'fake-bin-%s\\n' "$pkg" > "$target_dir/$pkg"
+chmod 755 "$target_dir/$pkg"`);
   const calls = path.join(temp, 'calls.txt');
   const env = {
     AMEOS_TEST_BIN: posix(bin),
@@ -235,7 +324,9 @@ fi`);
   check('successful orchestration isolates output and records provenance', () => {
     fs.writeFileSync(calls, '');
     const result = invoke([], { ...env, MAKEFLAGS: 'host-override' });
-    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    const pkgLogFile = path.join(result.work, 'packages.log');
+    const pkgLogText = fs.existsSync(pkgLogFile) ? fs.readFileSync(pkgLogFile, 'utf8') : '';
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}\n--- packages.log ---\n${pkgLogText}`);
     assert.match(result.stdout, /boot testing is still required/);
     const records = fs.readFileSync(calls, 'utf8').trim().split('\n');
     assert.equal(records.length, 4);
@@ -266,6 +357,100 @@ fi`);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /missing disc1 ISO/);
   });
+
+  // ── Desktop profile package integration tests ──────────────────────────────
+  const desktopAbi = process.platform === 'win32' ? 'FreeBSD-16-amd64' : 'FreeBSD:16:amd64';
+  check('desktop plan reports package staging and rejects invalid flag combinations', () => {
+    const plan = invoke(['--plan', '--profile', 'desktop-amd64']);
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.match(plan.stdout, /Package manifest: ameos\/packages\/desktop-amd64\.pkglist/);
+    assert.match(plan.stdout, /stage via stage-desktop-packages\.sh/);
+    assert.match(plan.stdout, /local\.post-configure/);
+
+    const noStagePlan = invoke(['--plan', '--profile', 'desktop-amd64', '--no-stage-packages', '--with-rust-bins']);
+    assert.equal(noStagePlan.status, 0, noStagePlan.stderr);
+    assert.match(noStagePlan.stdout, /disabled \(--no-stage-packages/);
+    assert.match(noStagePlan.stdout, /Rust binaries: enabled/);
+
+    reject(invoke(['--plan', '--profile', 'base-amd64', '--no-stage-packages']), /only valid for desktop/);
+    reject(invoke(['--plan', '--profile', 'desktop-amd64', '--no-stage-packages', '--packages-dir', '/tmp']), /mutually exclusive/);
+  });
+
+  check('desktop build stages packages, embeds overlay and local.post-configure into disc1, and keeps NOPKGBASE=yes', () => {
+    fs.writeFileSync(calls, '');
+    const pkgCalls = path.join(temp, 'desktop-pkg-calls.txt');
+    const result = invoke(['--profile', 'desktop-amd64'], {
+      ...env,
+      AMEOS_TEST_PKG_CALLS: posix(pkgCalls),
+    });
+    const pkgLogFile = path.join(result.work, 'packages.log');
+    const pkgLogText = fs.existsSync(pkgLogFile) ? fs.readFileSync(pkgLogFile, 'utf8') : '';
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}\n--- packages.log ---\n${pkgLogText}`);
+    const records = fs.readFileSync(calls, 'utf8').trim().split('\n');
+    // buildworld, buildkernel, obj, disc1, release, install
+    assert.equal(records.length, 6);
+    for (const record of records.slice(2)) {
+      assert.ok(record.includes('NOPKG=yes'), `expected NOPKG=yes in: ${record}`);
+      assert.ok(record.includes('NOPKGBASE=yes'), `expected NOPKGBASE=yes in: ${record}`);
+    }
+    const disc1 = path.join(result.work, 'obj/release/disc1');
+    assert.equal(fs.existsSync(path.join(disc1, 'usr/ameos/overlay.tar')), true);
+    assert.equal(fs.existsSync(path.join(disc1, 'usr/ameos/install-desktop-packages.sh')), true);
+    assert.equal(fs.existsSync(path.join(disc1, 'usr/ameos/desktop-amd64.pkglist')), true);
+    assert.equal(fs.existsSync(path.join(disc1, `usr/ameos/packages/${desktopAbi}/Latest/pkg.pkg`)), true);
+    assert.equal(fs.existsSync(path.join(disc1, 'usr/libexec/bsdinstall/local.post-configure')), true);
+    const metalog = fs.readFileSync(path.join(disc1, 'METALOG'), 'utf8');
+    assert.match(metalog, /^\.\/usr\/ameos type=dir .* uname=root gname=wheel$/m);
+    assert.match(metalog, /^\.\/usr\/libexec\/bsdinstall\/local\.post-configure type=file uname=root gname=wheel mode=0755$/m);
+    const profileEnv = fs.readFileSync(path.join(disc1, 'usr/ameos/profile.env'), 'utf8');
+    assert.match(profileEnv, /STAGED_PACKAGES=yes/);
+    assert.equal(fs.existsSync(path.join(result.work, 'artifacts/PACKAGES-MANIFEST.txt')), true);
+    const info = fs.readFileSync(path.join(result.work, 'artifacts/BUILD-INFO.txt'), 'utf8');
+    assert.match(info, /with_packages=yes/);
+    assert.match(info, /staged_packages=yes/);
+    assert.equal(fs.existsSync(pkgCalls), true);
+  });
+
+  check('desktop build with --no-stage-packages and --with-rust-bins stays offline (cargo --offline) and validates --packages-dir', () => {
+    fs.writeFileSync(calls, '');
+    const pkgCalls = path.join(temp, 'nostage-pkg-calls.txt');
+    const cargoCalls = path.join(temp, 'nostage-cargo-calls.txt');
+    // Ensure Cargo.toml exists inside the fixture snapshot for --with-rust-bins
+    write('ameos/Cargo.toml', '[workspace]\nmembers = []\n');
+    git('add', 'ameos/Cargo.toml');
+    git('commit', '-qm', 'add dummy Cargo.toml for rust-bins test');
+
+    const result = invoke(['--profile', 'desktop-amd64', '--no-stage-packages', '--with-rust-bins'], {
+      ...env,
+      AMEOS_TEST_PKG_CALLS: posix(pkgCalls),
+      AMEOS_TEST_CARGO_CALLS: posix(cargoCalls),
+    });
+    const pkgLogFile = path.join(result.work, 'packages.log');
+    const pkgLogText = fs.existsSync(pkgLogFile) ? fs.readFileSync(pkgLogFile, 'utf8') : '';
+    const rustLogFile = path.join(result.work, 'rust-bins.log');
+    const rustLogText = fs.existsSync(rustLogFile) ? fs.readFileSync(rustLogFile, 'utf8') : '';
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}\n--- packages.log ---\n${pkgLogText}\n--- rust-bins.log ---\n${rustLogText}`);
+    assert.equal(fs.existsSync(pkgCalls), false);
+    const cargoLog = fs.readFileSync(cargoCalls, 'utf8');
+    assert.match(cargoLog, /--locked --offline .*-p ame-loader/);
+    assert.match(cargoLog, /--locked --offline .*-p amede/);
+    const disc1 = path.join(result.work, 'obj/release/disc1');
+    assert.equal(fs.existsSync(path.join(disc1, 'usr/ameos/overlay.tar')), true);
+    assert.equal(fs.existsSync(path.join(disc1, 'usr/libexec/bsdinstall/local.post-configure')), true);
+    assert.equal(fs.existsSync(path.join(disc1, 'usr/ameos/packages')), false);
+    const profileEnv = fs.readFileSync(path.join(disc1, 'usr/ameos/profile.env'), 'utf8');
+    assert.match(profileEnv, /STAGED_PACKAGES=no/);
+
+    // Incomplete --packages-dir (missing catalog & packages) must be rejected upfront
+    const incompleteRepo = path.join(temp, 'incomplete-prestaged');
+    fs.mkdirSync(path.join(incompleteRepo, desktopAbi, 'Latest'), { recursive: true });
+    fs.writeFileSync(path.join(incompleteRepo, desktopAbi, 'Latest/pkg.pkg'), 'stub\n');
+    reject(
+      invoke(['--plan', '--profile', 'desktop-amd64', '--packages-dir', posix(incompleteRepo)]),
+      /missing catalog metadata|missing package archive/
+    );
+  });
+
   console.log(`${passed} checks passed; no FreeBSD compilation was performed.`);
 } finally {
   // Delete only the exact fixture created above, within the resolved temp root.
