@@ -50,6 +50,10 @@ jobs:
         run: node ameos/tests/ame-theme.test.mjs
       - name: Check ame-locale CLI, i18n, and session integration
         run: node ameos/tests/ame-locale.test.mjs
+      - name: Check ame-display monitor and HiDPI scale CLI
+        run: node ameos/tests/ame-display.test.mjs
+      - name: Check ame-net FreeBSD network and Wi-Fi CLI
+        run: node ameos/tests/ame-net.test.mjs
       - name: Check ameos-setup-user onboarding wizard
         run: node ameos/tests/ameos-setup-user.test.mjs
       - name: Check FreeBSD .pkg recipes and staging in ameos/ports
@@ -73,7 +77,7 @@ jobs:
           sh ameos/scripts/build-loader.sh --plan
 
   rust-workspace:
-    name: Rust workspace (ame-gfx, ame-loader, amede)
+    name: Rust workspace (ame-gfx, ame-compat, ame-loader, amede)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,16 +87,54 @@ jobs:
           targets: x86_64-unknown-freebsd
       - name: Check Rust formatting (workspace)
         run: cargo fmt --manifest-path ameos/Cargo.toml --all -- --check
-      - name: Unit tests (ame-gfx, ame-loader)
-        run: cargo test --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader
+      - name: Unit tests (ame-gfx, ame-compat, ame-loader)
+        run: cargo test --locked --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-compat -p ame-loader
       - name: Unit tests (amede headless)
-        run: cargo test --manifest-path ameos/Cargo.toml -p amede --no-default-features
+        run: cargo test --locked --manifest-path ameos/Cargo.toml -p amede --no-default-features
       - name: Clippy (host)
         run: |
-          cargo clippy --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader --all-targets -- -D warnings
-          cargo clippy --manifest-path ameos/Cargo.toml -p amede --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-compat -p ame-loader --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path ameos/Cargo.toml -p amede --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path ameos/Cargo.toml -p amede --all-targets -- -D warnings
       - name: Clippy (FreeBSD target)
         run: |
-          cargo clippy --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader --target x86_64-unknown-freebsd --all-targets -- -D warnings
-          cargo clippy --manifest-path ameos/Cargo.toml -p amede --no-default-features --target x86_64-unknown-freebsd --all-targets -- -D warnings
-          cargo clippy --manifest-path ameos/Cargo.toml -p amede --target x86_64-unknown-freebsd --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader --target x86_64-unknown-freebsd --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path ameos/Cargo.toml -p amede --no-default-features --target x86_64-unknown-freebsd --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path ameos/Cargo.toml -p amede --target x86_64-unknown-freebsd --all-targets -- -D warnings
+
+  amede-xvfb-smoke:
+    name: AmeDE PNG previews and Xvfb window smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Xvfb and runtime X11/font libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb fonts-dejavu-core libx11-6 libxcb1 libxcursor1 libxi6 libxrandr2 \
+            libxkbcommon0 libxkbcommon-x11-0
+      - name: Build windowed AmeDE binary
+        run: cargo build --locked --manifest-path ameos/Cargo.toml -p amede
+      - name: Render and verify PNG previews across themes and overlays
+        run: |
+          set -eu
+          out=$(mktemp -d)
+          trap 'rm -rf "$out"' EXIT
+          bin=ameos/target/debug/amede
+          "$bin" --theme amaterasu --preview "$out/amaterasu.png" --preview-control
+          "$bin" --theme sakura --preview "$out/sakura.png" --preview-notify --preview-power
+          "$bin" --theme oled --preview "$out/oled.png" --preview-notify --preview-locked
+          for f in "$out/amaterasu.png" "$out/sakura.png" "$out/oled.png"; do
+            [ -s "$f" ]
+            head -c 8 "$f" | od -An -tx1 | tr -d ' \n' | grep -qx '89504e470d0a1a0a'
+          done
+      - name: Run windowed AmeDE under Xvfb
+        run: |
+          set -eu
+          set +e
+          xvfb-run -a -s "-screen 0 1100x700x24" timeout 3s ameos/target/debug/amede --theme amaterasu
+          rc=$?
+          set -e
+          # timeout exits 124 when AmeDE stays up and draws cleanly until killed.
+          [ "$rc" -eq 124 ]

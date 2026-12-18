@@ -11,7 +11,7 @@
 |---|---|---|---|
 | `ameos-themes` | `x11-themes/ameos-themes` | `FreeBSD:*:*` | Канонические темы `/usr/local/share/ameos/themes/{amaterasu,sakura,oled}.theme` |
 | `ameos-loader` | `sysutils/ameos-loader` | `FreeBSD:16:amd64` | `/usr/local/sbin/ame-loader`, `/etc/rc.d/ame-loader` |
-| `ameos-desktop` | `x11/ameos-desktop` | `FreeBSD:16:amd64` | `amede`, `amede-session`, `ame-notify`, `ame-theme`, `ame-locale`, `ameos-setup-user`, `amede.desktop`, `wayfire-amede.ini`, `foot.ini` (зависит от `ameos-themes`, `wayfire`, `foot`, `seatd`, `dejavu`, `liberation-fonts-ttf`) |
+| `ameos-desktop` | `x11/ameos-desktop` | `FreeBSD:16:amd64` | `amede`, `amede-session`, `ame-notify`, `ame-theme`, `ame-locale`, `ame-display`, `ameos-setup-user`, `amede.desktop`, `wayfire-amede.ini`, `foot.ini` (зависит от `ameos-themes`, `wayfire`, `wlr-randr`, `foot`, `seatd`, `dejavu`, `liberation-fonts-ttf`) |
 
 ## Использование
 

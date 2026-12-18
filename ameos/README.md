@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `base-revision` | Исходный коммит FreeBSD | Зафиксирован |
 | `profiles/` | Состав и параметры сборки | `base-amd64`, `compact-amd64`, `v0.2-b-amd64`, `desktop-amd64` |
-| `scripts/` | Сборка образов, overlay, `ame-loader`, `amede`, пакеты, `ame-theme`, `ame-locale`, `ameos-setup-user`, `ame-be`, `ameos-hw-report`, `sign-release.sh` | Полная сборка `compact-amd64` подтверждена; полный набор CLI и desktop-автоматизации |
+| `scripts/` | Сборка образов, overlay, `ame-loader`, `amede`, пакеты, `ame-theme`, `ame-locale`, `ame-display`, `ame-net`, `ameos-setup-user`, `ame-be`, `ameos-hw-report`, `sign-release.sh` | Полная сборка `compact-amd64` подтверждена; полный набор CLI и desktop-автоматизации |
 | `docs/` | Архитектура, сборка, дорожная карта, валидация | Актуальная документация |
 | `graphics/` | Программный графический API (`ame-gfx`) | Буфер XRGB8888, композиция слоёв, SSE2 на amd64 |
 | `desktop/` | Компоненты и сессия AmeDE (`amede`) | Панель, часы TZif, статус FreeBSD, меню питания, уведомления, блокировка/OLED, синхронизация тем |
@@ -38,6 +38,8 @@ node ameos/tests/desktop-packages.test.mjs
 node ameos/tests/ame-notify.test.mjs
 node ameos/tests/ame-theme.test.mjs
 node ameos/tests/ame-locale.test.mjs
+node ameos/tests/ame-display.test.mjs
+node ameos/tests/ame-net.test.mjs
 node ameos/tests/ameos-setup-user.test.mjs
 node ameos/tests/ports-pkg.test.mjs
 node ameos/tests/ame-be.test.mjs

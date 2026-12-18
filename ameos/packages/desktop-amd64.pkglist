@@ -12,6 +12,7 @@ wayfire
 wayland
 seatd
 libxkbcommon
+wlr-randr
 
 # Rendering and X11 compatibility
 mesa-libs

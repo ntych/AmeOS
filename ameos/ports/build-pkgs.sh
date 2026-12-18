@@ -162,6 +162,7 @@ validate_recipe() {
             ameos/overlay/usr/local/bin/ame-notify \
             ameos/overlay/usr/local/bin/ame-theme \
             ameos/overlay/usr/local/bin/ame-locale \
+            ameos/overlay/usr/local/bin/ame-display \
             ameos/overlay/usr/local/bin/ameos-setup-user \
             ameos/overlay/usr/local/share/wayland-sessions/amede.desktop \
             ameos/overlay/etc/xdg/wayfire/wayfire-amede.ini \
@@ -217,7 +218,7 @@ stage_package() {
         bin=${desktop_bin:-$root/ameos/target/release/amede}
         [ -f "$bin" ] || fail "amede binary not found at $bin (build with build-desktop.sh or pass --desktop-bin)"
         install_file "$bin" "$stage_root/usr/local/bin/amede" 755
-        for tool in amede-session ame-notify ame-theme ame-locale ameos-setup-user; do
+        for tool in amede-session ame-notify ame-theme ame-locale ame-display ameos-setup-user; do
             install_file "$root/ameos/overlay/usr/local/bin/$tool" "$stage_root/usr/local/bin/$tool" 755
         done
         install_file "$root/ameos/overlay/usr/local/share/wayland-sessions/amede.desktop" \
