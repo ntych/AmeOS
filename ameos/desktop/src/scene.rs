@@ -207,6 +207,23 @@ impl Layout {
                 .then_some(Action::UnlockButton);
         }
 
+        // Control Center dropdown is painted above the power menu, notifications,
+        // and desktop chrome, so hit-testing checks it first to match visual z-order.
+        if scene.control_center && self.rect(self.control_center()).contains(px, py) {
+            for (rect, action) in [
+                (self.cc_vol_down(), Action::VolumeDown),
+                (self.cc_vol_mute(), Action::ToggleMute),
+                (self.cc_vol_up(), Action::VolumeUp),
+                (self.cc_dnd_button(), Action::ToggleDnd),
+                (self.cc_terminal_button(), Action::Terminal),
+            ] {
+                if self.rect(rect).contains(px, py) {
+                    return Some(action);
+                }
+            }
+            return Some(Action::PopupSurface);
+        }
+
         // Power & session dropdown sits above notifications and desktop chrome.
         // Consume every hit inside its bounding rectangle so clicks on the
         // header, padding, or row gaps never dismiss a toast underneath.
@@ -219,22 +236,6 @@ impl Layout {
                 (4, Action::SystemPower(PowerAction::Shutdown)),
             ] {
                 if self.rect(self.power_menu_item(idx)).contains(px, py) {
-                    return Some(action);
-                }
-            }
-            return Some(Action::PopupSurface);
-        }
-
-        // Control Center dropdown sits above notifications and desktop chrome.
-        if scene.control_center && self.rect(self.control_center()).contains(px, py) {
-            for (rect, action) in [
-                (self.cc_vol_down(), Action::VolumeDown),
-                (self.cc_vol_mute(), Action::ToggleMute),
-                (self.cc_vol_up(), Action::VolumeUp),
-                (self.cc_dnd_button(), Action::ToggleDnd),
-                (self.cc_terminal_button(), Action::Terminal),
-            ] {
-                if self.rect(rect).contains(px, py) {
                     return Some(action);
                 }
             }
@@ -973,10 +974,13 @@ impl Scene {
             &net_text,
         );
 
-        let bat_part = match &self.status.current.battery {
-            Some(b) if b.charging => format!("Батарея {}% (зарядка)", b.percent),
-            Some(b) => format!("Батарея {}%", b.percent),
-            None => "Питание от сети".to_owned(),
+        let bat_part = match (&self.status.current.battery, self.status.current.ac_online) {
+            (Some(b), _) if b.charging => format!("Батарея {}% (зарядка)", b.percent),
+            (Some(b), Some(true)) => format!("Батарея {}% (от сети)", b.percent),
+            (Some(b), _) => format!("Батарея {}%", b.percent),
+            (None, Some(true)) => "Питание от сети".to_owned(),
+            (None, Some(false)) => "От батареи (нет данных %)".to_owned(),
+            (None, None) => "Питание: нет данных".to_owned(),
         };
         let pwr_line = match self.status.current.uptime_secs {
             Some(secs) => format!("{bat_part} · {}", format_uptime(secs)),
@@ -1572,6 +1576,19 @@ mod tests {
                 now
             ),
             Some(Action::PopupSurface)
+        );
+
+        // Even if both popups were somehow open at once, Control Center (painted on top)
+        // takes precedence over the underlying power menu so VolumeUp never triggers logout.
+        scene.power_menu = true;
+        assert_eq!(
+            layout.hit(
+                f64::from(vol_up.x + 10),
+                f64::from(vol_up.y + 10),
+                &scene,
+                now
+            ),
+            Some(Action::VolumeUp)
         );
     }
 

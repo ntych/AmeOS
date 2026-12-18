@@ -10,13 +10,14 @@ usage() {
     cat <<'EOF'
 Usage: ame-net [status]
        ame-net scan [--iface wlan0]
-       ame-net wifi-connect SSID [--iface wlan0] (--passphrase-stdin | --open) [--dry-run]
+       ame-net wifi-connect SSID [--iface wlan0] (--passphrase-stdin | --open) [--hidden] [--dry-run]
        ame-net dhcp IFACE [--dry-run]
        ame-net dns [list | set IP [IP ...]] [--dry-run]
        ame-net -h | --help
 
 Wi-Fi uses the first wlan interface by default. Supply a WPA passphrase
-as one line on standard input. Use --open for an unsecured network.
+as one line on standard input. Use --open for an unsecured network and
+--hidden to set scan_ssid=1 for hidden SSIDs.
 --dry-run validates the request and shows the planned changes.
 EOF
 }
@@ -24,7 +25,9 @@ EOF
 wpa_conf=${AMEOS_WPA_CONF:-/etc/wpa_supplicant.conf}
 resolv_conf=${AMEOS_RESOLV_CONF:-/etc/resolv.conf}
 service_bin=${AMEOS_SERVICE_BIN:-service}
+sysrc_bin=${AMEOS_SYSRC_BIN:-}
 dry_run=no
+hidden=no
 
 validate_iface() {
     case "$1" in
@@ -79,6 +82,7 @@ write_config() (
     shift 2
     case "$dest" in /*) ;; *) dest=./$dest ;; esac
     [ ! -d "$dest" ] || fail "configuration path is a directory: $dest"
+    [ ! -L "$dest" ] || fail "refusing to replace symlinked configuration file: $dest"
     if [ "$dry_run" = yes ]; then
         "$@" > /dev/null
         exit 0
@@ -116,34 +120,103 @@ write_psk() {
         }' || fail 'invalid passphrase: use 8..63 printable ASCII bytes without double quotes or backslashes'
 }
 
+check_wpa_rc() {
+    rc_var=ifconfig_$(printf '%s' "$1" | tr './+-' '____')
+    if [ -n "$sysrc_bin" ]; then
+        command -v "$sysrc_bin" >/dev/null 2>&1 ||
+            fail "sysrc command not found: $sysrc_bin"
+        rc_cmd=$sysrc_bin
+    elif command -v sysrc >/dev/null 2>&1; then
+        rc_cmd=sysrc
+    else
+        return 0
+    fi
+    rc_val=$("$rc_cmd" -n "$rc_var" 2>/dev/null || true)
+    if [ -z "$rc_val" ]; then
+        rc_val=$("$rc_cmd" -n ifconfig_DEFAULT 2>/dev/null || true)
+    fi
+    if ! printf '%s\n' "$rc_val" | awk '
+        {
+            for (i = 1; i <= NF; i++)
+                if (tolower($i) == "wpa") found = 1
+        }
+        END { exit !found }'; then
+        if [ -n "$rc_val" ]; then
+            fail "$1 is not configured for WPA ($rc_var=\"$rc_val\"); run: sysrc ${rc_var}+=\"WPA\""
+        else
+            fail "$1 is not configured for WPA ($rc_var is unset); run: sysrc ${rc_var}=\"WPA DHCP\""
+        fi
+    fi
+}
+
 write_wifi() {
     # Compare literal quoted SSIDs, including spaces and # characters,
-    # without interpreting them as regular expressions.
+    # without interpreting them as regular expressions. Assign a priority
+    # strictly above any remaining profile (minimum 10, above bsdinstall's 5)
+    # and preserve scan_ssid=1 for hidden networks.
     if [ -e "$wpa_conf" ]; then
-        awk -v ssid="$ssid" '
-            BEGIN { quoted = "\"" ssid "\"" }
+        target_ssid=$ssid target_hidden=$hidden awk '
+            BEGIN {
+                ssid = ENVIRON["target_ssid"]
+                quoted = "\"" ssid "\""
+                want_hidden = (ENVIRON["target_hidden"] == "yes")
+                max_other_prio = 0
+                preserved_hidden = 0
+            }
             /^[[:space:]]*network[[:space:]]*=[[:space:]]*[{][[:space:]]*(#.*)?$/ {
                 if (inside) exit 1
                 inside = 1
                 replace = 0
+                block_prio = 0
+                block_hidden = 0
                 block = ""
             }
             !inside { print; next }
             {
                 block = block $0 "\n"
-                if (sub(/^[[:space:]]*ssid[[:space:]]*=[[:space:]]*/, "") &&
-                    index($0, quoted) == 1 &&
-                    substr($0, length(quoted) + 1) ~ /^[[:space:]]*(#.*)?$/)
+                line = $0
+                if (sub(/^[[:space:]]*ssid[[:space:]]*=[[:space:]]*/, "", line) &&
+                    index(line, quoted) == 1 &&
+                    substr(line, length(quoted) + 1) ~ /^[[:space:]]*(#.*)?$/)
                     replace = 1
+                line = $0
+                if (sub(/^[[:space:]]*priority[[:space:]]*=[[:space:]]*/, "", line)) {
+                    sub(/[[:space:]]*(#.*)?$/, "", line)
+                    if (line ~ /^[0-9]+$/) {
+                        p = line + 0
+                        if (p > block_prio) block_prio = p
+                    }
+                }
+                line = $0
+                if (sub(/^[[:space:]]*scan_ssid[[:space:]]*=[[:space:]]*/, "", line)) {
+                    sub(/[[:space:]]*(#.*)?$/, "", line)
+                    if (line == "1") block_hidden = 1
+                }
                 if ($0 ~ /^[[:space:]]*[}][[:space:]]*(#.*)?$/) {
-                    if (!replace) printf "%s", block
+                    if (replace) {
+                        if (block_hidden) preserved_hidden = 1
+                    } else {
+                        printf "%s", block
+                        if (block_prio > max_other_prio) max_other_prio = block_prio
+                    }
                     inside = 0
                 }
             }
-            END { if (inside) exit 1 }' < "$wpa_conf" ||
+            END {
+                if (inside) exit 1
+                prio = (max_other_prio >= 10) ? max_other_prio + 1 : 10
+                printf "network={\n    ssid=\"%s\"\n", ssid
+                if (want_hidden || preserved_hidden) printf "    scan_ssid=1\n"
+                printf "    priority=%d\n", prio
+            }' < "$wpa_conf" ||
             fail 'cannot safely read existing Wi-Fi configuration'
+    else
+        printf 'network={\n    ssid="%s"\n' "$ssid"
+        if [ "$hidden" = yes ]; then
+            printf '    scan_ssid=1\n'
+        fi
+        printf '    priority=10\n'
     fi
-    printf 'network={\n    ssid="%s"\n' "$ssid"
     if [ "$auth" = --open ]; then
         printf '    key_mgmt=NONE\n'
     else
@@ -179,6 +252,10 @@ wifi() {
                 fail 'wifi-connect accepts only one of --passphrase-stdin or --open'
             auth=$1
             ;;
+        --hidden)
+            [ "$action" = wifi-connect ] || fail 'scan does not accept --hidden'
+            hidden=yes
+            ;;
         --dry-run)
             [ "$action" = wifi-connect ] || fail 'scan does not accept --dry-run'
             dry_run=yes
@@ -198,9 +275,14 @@ wifi() {
         validate_iface "$iface"
     fi
     if [ "$action" = scan ]; then
+        if ifconfig "$iface" scan 2>/dev/null; then
+            return
+        fi
+        printf 'ame-net: active scan on %s failed (try running as root); showing cached scan results\n' "$iface" >&2
         ifconfig "$iface" list scan
         return
     fi
+    check_wpa_rc "$iface"
     write_config "$wpa_conf" 600 write_wifi
     if [ "$dry_run" = yes ]; then
         printf 'ame-net: would update %s for SSID "%s"\n' "$wpa_conf" "$ssid"

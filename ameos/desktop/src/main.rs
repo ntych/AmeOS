@@ -71,6 +71,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if set_passcode && clear_passcode {
         return Err("--set-passcode and --clear-passcode are mutually exclusive".into());
     }
+    if preview_power && preview_control {
+        return Err("--preview-power and --preview-control are mutually exclusive".into());
+    }
     if sync_theme
         && (set_passcode
             || clear_passcode

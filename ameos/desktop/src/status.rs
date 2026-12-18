@@ -62,6 +62,7 @@ pub struct SystemStatus {
     pub audio: Option<AudioInfo>,
     pub network: Option<NetworkInfo>,
     pub battery: Option<BatteryInfo>,
+    pub ac_online: Option<bool>,
     pub memory: Option<MemoryInfo>,
     pub uptime_secs: Option<u64>,
     pub os_name: Option<String>,
@@ -74,6 +75,7 @@ impl SystemStatus {
             audio: None,
             network: None,
             battery: None,
+            ac_online: None,
             memory: None,
             uptime_secs: None,
             os_name: None,
@@ -97,6 +99,7 @@ impl SystemStatus {
                 percent: 86,
                 charging: false,
             }),
+            ac_online: Some(false),
             memory: Some(MemoryInfo {
                 used_mib: 2458,
                 total_mib: 16384,
@@ -119,6 +122,7 @@ impl SystemStatus {
             status.audio = freebsd::audio();
             status.network = freebsd::network();
             status.battery = freebsd::battery();
+            status.ac_online = freebsd::ac_online();
             status.memory = freebsd::memory();
             status.uptime_secs = freebsd::uptime_secs();
             status.os_name = freebsd::os_name();
@@ -153,6 +157,7 @@ impl SystemStatus {
         let changed = self.audio != fresh.audio
             || self.network != fresh.network
             || self.battery != fresh.battery
+            || self.ac_online != fresh.ac_online
             || self.memory != fresh.memory
             || self.uptime_secs != fresh.uptime_secs
             || self.os_name != fresh.os_name;
@@ -381,6 +386,16 @@ pub fn parse_freebsd_battery(life_out: &str, state_out: &str) -> Option<BatteryI
     })
 }
 
+/// Parses FreeBSD `sysctl -n hw.acpi.acline` (`0` = battery/offline, `1` = AC online).
+#[cfg_attr(not(any(target_os = "freebsd", test)), allow(dead_code))]
+pub fn parse_freebsd_acline(acline_out: &str) -> Option<bool> {
+    match acline_out.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
 /// Computes used and total RAM in MiB from FreeBSD `hw.physmem`, `hw.pagesize`,
 /// and `vm.stats.vm.{v_free_count,v_inactive_count,v_cache_count}`.
 #[cfg_attr(not(any(target_os = "freebsd", test)), allow(dead_code))]
@@ -574,6 +589,10 @@ mod freebsd {
         let life = read("sysctl", &["-n", "hw.acpi.battery.life"])?;
         let state = read("sysctl", &["-n", "hw.acpi.battery.state"])?;
         parse_freebsd_battery(&life, &state)
+    }
+
+    pub(super) fn ac_online() -> Option<bool> {
+        parse_freebsd_acline(&read("sysctl", &["-n", "hw.acpi.acline"])?)
     }
 
     pub(super) fn memory() -> Option<MemoryInfo> {
@@ -817,6 +836,11 @@ mod tests {
         for state in ["", "-1", "7", "15", "263", "bad"] {
             assert_eq!(parse_freebsd_battery("100", state), None, "{state}");
         }
+        assert_eq!(parse_freebsd_acline("1\n"), Some(true));
+        assert_eq!(parse_freebsd_acline(" 0 "), Some(false));
+        for bad in ["", "-1", "2", "yes", "bad"] {
+            assert_eq!(parse_freebsd_acline(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -942,6 +966,8 @@ mod tests {
         fresh.network.as_mut().unwrap().iface = "wlan1".into();
         assert!(status.apply_probe(fresh.clone()));
         fresh.battery = None;
+        assert!(status.apply_probe(fresh.clone()));
+        fresh.ac_online = Some(true);
         assert!(status.apply_probe(fresh.clone()));
         assert_eq!(status, fresh);
     }

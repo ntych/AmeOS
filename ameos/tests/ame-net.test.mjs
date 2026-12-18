@@ -33,9 +33,11 @@ function run(args, input = '', env = {}) {
     AMEOS_WPA_CONF: posix(wpa),
     AMEOS_RESOLV_CONF: posix(resolv),
     AMEOS_SERVICE_BIN: '',
+    AMEOS_SYSRC_BIN: '',
     MOCK_BIN: posix(bin),
     ACTIONS: posix(log),
     IFACES: 'lo0 em0 wlan0 wlan1',
+    RC_WPA: 'WPA DHCP',
     ...env,
   };
   // Git for Windows prepends its own utilities at launch. Install the
@@ -113,8 +115,28 @@ wlan0: flags=8843<UP,BROADCAST>
 EOF
   ;;
 -l) [ "$#" -eq 1 ]; printf '%s\\n' "$IFACES" ;;
-*) [ "$#" -eq 3 ] && [ "$2" = list ] && [ "$3" = scan ] || exit 3
-   printf '%s: Cafe 2437 MHz\\n' "$1" ;;
+*)
+  if [ "$#" -eq 2 ] && [ "$2" = scan ]; then
+    [ "\${FAIL_ACTIVE_SCAN:-0}" = 0 ] || exit 1
+    printf '%s: Cafe 2437 MHz (fresh)\\n' "$1"
+  elif [ "$#" -eq 3 ] && [ "$2" = list ] && [ "$3" = scan ]; then
+    printf '%s: Cafe 2437 MHz (cached)\\n' "$1"
+  else
+    exit 3
+  fi
+  ;;
+esac`);
+  mock('sysrc', `[ "$1" = -n ] && [ "$#" -eq 2 ] || exit 2
+case "$2" in
+  ifconfig_DEFAULT)
+    [ -n "\${RC_DEFAULT:-}" ] || exit 1
+    printf '%s\\n' "$RC_DEFAULT"
+    ;;
+  ifconfig_*)
+    [ -n "\${RC_WPA:-}" ] || exit 1
+    printf '%s\\n' "$RC_WPA"
+    ;;
+  *) exit 1 ;;
 esac`);
   mock('route', `[ "$*" = "-n get default" ] && [ "\${NO_ROUTE:-0}" = 0 ] || exit 1
 printf '   route to: default\\n    gateway: 192.0.2.254\\n  interface: em0\\n'`);
@@ -147,7 +169,7 @@ exec mktemp "$@"`);
     const help = invoke(['--help']);
     assert.equal(invoke(['-h']), help);
     for (const term of ['Usage: ame-net', 'status', 'scan', 'wifi-connect', '--passphrase-stdin',
-      '--open', 'dhcp', 'dns', '--dry-run']) assert.ok(help.includes(term), term);
+      '--open', '--hidden', 'dhcp', 'dns', '--dry-run']) assert.ok(help.includes(term), term);
   });
 
   check('status filters pseudo interfaces and reports links, addresses, route and DNS', () => {
@@ -162,10 +184,14 @@ exec mktemp "$@"`);
     assert.match(missing, /Default route: none\nDNS: none/);
   });
 
-  check('scan selects the first wlan, honors --iface and explains missing Wi-Fi', () => {
-    assert.equal(invoke(['scan'], '', { IFACES: 'em0 wlan5 wlan0' }), 'wlan5: Cafe 2437 MHz\n');
+  check('scan runs active discovery first, falls back to cached list scan with notice, and explains missing Wi-Fi', () => {
+    assert.equal(invoke(['scan'], '', { IFACES: 'em0 wlan5 wlan0' }), 'wlan5: Cafe 2437 MHz (fresh)\n');
     const wired = { IFACES: 'lo0 em0' };
-    assert.equal(invoke(['scan', '--iface', 'wifi-1.0_test'], '', wired), 'wifi-1.0_test: Cafe 2437 MHz\n');
+    assert.equal(invoke(['scan', '--iface', 'wifi-1.0_test'], '', wired), 'wifi-1.0_test: Cafe 2437 MHz (fresh)\n');
+    const fallback = run(['scan', '--iface', 'wlan0'], '', { FAIL_ACTIVE_SCAN: '1' });
+    assert.equal(fallback.status, 0, fallback.stderr);
+    assert.equal(fallback.stdout, 'wlan0: Cafe 2437 MHz (cached)\n');
+    assert.match(fallback.stderr, /cached scan results/i);
     assert.match(reject(['scan'], '', wired), /no wlan interface/i);
     assert.match(reject(connect, secret, wired), /no wlan interface/i);
     assert.equal(fs.existsSync(wpa), false);
@@ -182,28 +208,30 @@ exec mktemp "$@"`);
     assert.equal(read(log), '');
   });
 
-  check('WPA creation preserves a single literal stdin line, installs mode 0600 and restarts netif', () => {
+  check('WPA creation preserves a single literal stdin line, assigns priority>=10, installs mode 0600 and restarts netif', () => {
     const out = invoke(connect, secret + '\r\nignored second line\n');
     assert.ok(!out.includes(secret.trim()));
-    assert.equal(read(wpa), `network={\n    ssid="${ssid}"\n    psk="${secret}"\n}\n`);
+    assert.equal(read(wpa), `network={\n    ssid="${ssid}"\n    priority=10\n    psk="${secret}"\n}\n`);
     if (process.platform !== 'win32') assert.equal(fs.statSync(wpa).mode & 0o777, 0o600);
     assert.equal(read(log), 'service netif restart wlan0\n');
   });
 
-  check('updates only exact SSIDs, removes duplicates and is byte-idempotent', () => {
+  check('updates only exact SSIDs, removes duplicates, raises priority above saved blocks, preserves scan_ssid=1 and is byte-idempotent', () => {
     const other = `# saved networks
 ctrl_interface=/var/run/wpa_supplicant
 network={
     ssid="Cafe #1 a"
     psk="keep this"
+    priority=5
 }
 network={
     ssid="${ssid} guest"
     key_mgmt=NONE
+    priority=14
 }
 `;
     const existing = other + read(wpa) +
-      ` network = { # duplicate\n  ssid = "${ssid}" # old\n  psk="old password"\n }\ncountry=US\n`;
+      ` network = { # duplicate\n  ssid = "${ssid}" # old\n  scan_ssid=1\n  psk="old password"\n }\ncountry=US\n`;
     fs.writeFileSync(wpa, existing);
     const key = 'x'.repeat(63);
     const args = [...connect, '--iface', 'wlan3'];
@@ -214,16 +242,72 @@ network={
     assert.equal(read(log), '');
     for (let i = 0; i < 2; i++) {
       invoke(args, key, env);
-      assert.equal(read(wpa), other + `country=US\nnetwork={\n    ssid="${ssid}"\n    psk="${key}"\n}\n`);
+      assert.equal(
+        read(wpa),
+        other + `country=US\nnetwork={\n    ssid="${ssid}"\n    scan_ssid=1\n    priority=15\n    psk="${key}"\n}\n`,
+      );
     }
     assert.equal(read(log), 'other-service netif restart wlan3\n'.repeat(2));
   });
 
-  check('open Wi-Fi removes the old PSK and uses key_mgmt=NONE', () => {
+  check('open Wi-Fi removes the old PSK, preserves hidden scan_ssid=1 and uses key_mgmt=NONE', () => {
     invoke(['wifi-connect', ssid, ...explicit, '--open']);
-    assert.ok(read(wpa).endsWith(`network={\n    ssid="${ssid}"\n    key_mgmt=NONE\n}\n`));
+    assert.ok(read(wpa).endsWith(`network={\n    ssid="${ssid}"\n    scan_ssid=1\n    priority=15\n    key_mgmt=NONE\n}\n`));
     assert.ok(!read(wpa).includes('x'.repeat(63)));
     assert.equal(read(log), 'service netif restart wlan0\n');
+    invoke(['wifi-connect', 'StealthNet', ...explicit, '--open', '--hidden']);
+    assert.ok(read(wpa).endsWith('network={\n    ssid="StealthNet"\n    scan_ssid=1\n    priority=16\n    key_mgmt=NONE\n}\n'));
+  });
+
+  check('wifi-connect rejects interfaces lacking WPA in rc.conf before modifying files', () => {
+    const before = read(wpa);
+    const errNoWpa = reject([...connect, ...explicit], secret, { RC_WPA: 'DHCP' });
+    assert.match(errNoWpa, /sysrc ifconfig_wlan0\+="WPA"/);
+    const errUnset = reject([...connect, '--iface', 'wlan-1.0'], secret, { RC_WPA: '' });
+    assert.match(errUnset, /sysrc ifconfig_wlan_1_0="WPA DHCP"/);
+    assert.equal(read(wpa), before);
+    assert.equal(read(log), '');
+  });
+
+  check('refuses symlinked wpa_supplicant.conf and resolv.conf destinations', () => {
+    const targetWpa = path.join(etc, 'real-wpa.conf');
+    const targetResolv = path.join(etc, 'real-resolv.conf');
+    const linkWpa = path.join(etc, 'link-wpa.conf');
+    const linkResolv = path.join(etc, 'link-resolv.conf');
+    fs.writeFileSync(targetWpa, 'keep-wpa\n');
+    fs.writeFileSync(targetResolv, 'nameserver 1.1.1.1\n');
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(targetWpa, linkWpa);
+      fs.symlinkSync(targetResolv, linkResolv);
+      symlinkCreated = true;
+    } catch (err) {
+      if (process.platform === 'win32' && (err.code === 'EPERM' || err.code === 'EACCES')) {
+        // Windows without Developer Mode cannot create NTFS symlinks; verify via POSIX ln -s fallback or skip.
+        const ln = spawnSync(shell, ['-c', 'PATH=/usr/bin:/bin; ln -s "$1" "$2" && ln -s "$3" "$4"', '_',
+          posix(targetWpa), posix(linkWpa), posix(targetResolv), posix(linkResolv)], { encoding: 'utf8' });
+        symlinkCreated = ln.status === 0 && spawnSync(shell, ['-c', '[ -L "$1" ]', '_', posix(linkWpa)]).status === 0;
+      } else {
+        throw err;
+      }
+    }
+    if (symlinkCreated) {
+      assert.match(
+        reject([...connect, ...explicit], secret, { AMEOS_WPA_CONF: posix(linkWpa) }),
+        /symlinked configuration file/i,
+      );
+      assert.match(
+        reject(['dns', 'set', '1.1.1.1'], '', { AMEOS_RESOLV_CONF: posix(linkResolv) }),
+        /symlinked configuration file/i,
+      );
+      assert.equal(read(targetWpa), 'keep-wpa\n');
+      assert.equal(read(targetResolv), 'nameserver 1.1.1.1\n');
+      assert.equal(read(log), '');
+    }
+    fs.rmSync(linkWpa, { force: true });
+    fs.rmSync(linkResolv, { force: true });
+    fs.rmSync(targetWpa, { force: true });
+    fs.rmSync(targetResolv, { force: true });
   });
 
   check('rejects unsafe SSIDs, option conflicts and secrets in argv', () => {

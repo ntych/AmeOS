@@ -104,17 +104,31 @@ printf '%s\\n' "$*" >> "${posix(wlrLog)}"
       '--output eDP-1 --mode 2560x1600@60 --scale 1.5 --pos 0,0 --transform normal',
     );
 
-    // Add second monitor
-    const r2 = run([script, 'set', 'DP-1', '--mode', '1920x1080', '--position', '1707,0'], {
+    // Add second monitor with fractional refresh rate -> Wayfire persists integer mHz while wlr-randr gets Hz
+    const r2 = run([script, 'set', 'DP-1', '--mode', '1920x1080@59.94', '--position', '1707,0', '--apply'], {
       XDG_CONFIG_HOME: posix(cfg),
       WAYFIRE_CONFIG_FILE: posix(sysWf),
+      AMEOS_WLR_RANDR_BIN: posix(fakeWlr),
     });
     assert.equal(r2.status, 0, r2.stderr);
 
     const wf = fs.readFileSync(path.join(cfg, 'wayfire/wayfire.ini'), 'utf8');
     assert.match(wf, /\[output:eDP-1\]\nmode = 2560x1600@60\nscale = 1\.5\nposition = 0,0\ntransform = normal/);
-    assert.match(wf, /\[output:DP-1\]\nmode = 1920x1080\nposition = 1707,0/);
+    assert.match(wf, /\[output:DP-1\]\nmode = 1920x1080@59940\nposition = 1707,0/);
     assert.match(wf, /amede = amede/);
+
+    // Switch DP-1 back to auto with --apply -> passes --preferred to wlr-randr and persists mode = auto
+    const rAuto = run([script, 'set', 'DP-1', '--mode', 'auto', '--apply'], {
+      XDG_CONFIG_HOME: posix(cfg),
+      WAYFIRE_CONFIG_FILE: posix(sysWf),
+      AMEOS_WLR_RANDR_BIN: posix(fakeWlr),
+    });
+    assert.equal(rAuto.status, 0, rAuto.stderr);
+    const wfAfterAuto = fs.readFileSync(path.join(cfg, 'wayfire/wayfire.ini'), 'utf8');
+    assert.match(wfAfterAuto, /\[output:DP-1\]\nmode = auto\nposition = 1707,0/);
+    const wlrLines = fs.readFileSync(wlrLog, 'utf8').trim().split('\n');
+    assert.equal(wlrLines[1], '--output DP-1 --mode 1920x1080@59.94 --pos 1707,0');
+    assert.equal(wlrLines[2], '--output DP-1 --preferred');
 
     // status reads both outputs even while WAYFIRE_CONFIG_FILE points to system default
     const st = run([script, 'status'], {
@@ -124,7 +138,7 @@ printf '%s\\n' "$*" >> "${posix(wlrLog)}"
     });
     assert.equal(st.status, 0, st.stderr);
     assert.match(st.stdout, /eDP-1\s+mode=2560x1600@60\s+scale=1\.5\s+position=0,0\s+transform=normal/);
-    assert.match(st.stdout, /DP-1\s+mode=1920x1080\s+scale=1\.0\s+position=1707,0\s+transform=normal/);
+    assert.match(st.stdout, /DP-1\s+mode=auto\s+scale=1\.0\s+position=1707,0\s+transform=normal/);
 
     // Updating eDP-1 scale preserves mode/position/transform and is idempotent
     const r3 = run([script, 'set', 'eDP-1', '--scale', '1.25'], { XDG_CONFIG_HOME: posix(cfg) });
