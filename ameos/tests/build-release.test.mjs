@@ -88,7 +88,7 @@ try {
   for (const relative of ['.gitattributes', 'scripts/build-release.sh', 'scripts/apply-overlay.sh',
     'scripts/stage-desktop-packages.sh', 'scripts/install-desktop-packages.sh',
     'scripts/bsdinstall-post-configure.sh', 'scripts/build-loader.sh',
-    'scripts/build-desktop.sh',
+    'scripts/build-desktop.sh', 'scripts/sign-release.sh',
     'profiles/base-amd64.conf', 'profiles/base-amd64.src.conf',
     'profiles/compact-amd64.conf', 'profiles/compact-amd64.src.conf',
     'profiles/desktop-amd64.conf', 'profiles/desktop-amd64.src.conf',
@@ -289,6 +289,13 @@ target_dir="$(dirname "$manifest")/target/release"
 mkdir -p "$target_dir"
 printf 'fake-bin-%s\\n' "$pkg" > "$target_dir/$pkg"
 chmod 755 "$target_dir/$pkg"`);
+  tool('signify', `
+msg=; out=
+while [ "$#" -gt 0 ]; do
+  case "$1" in -m) msg=$2; shift 2 ;; -x) out=$2; shift 2 ;; *) shift ;; esac
+done
+printf 'untrusted comment: test sig\\nFAKE_SIG\\n' > "$out"
+cat "$msg" >> "$out"`);
   const calls = path.join(temp, 'calls.txt');
   const env = {
     AMEOS_TEST_BIN: posix(bin),
@@ -449,6 +456,21 @@ chmod 755 "$target_dir/$pkg"`);
       invoke(['--plan', '--profile', 'desktop-amd64', '--packages-dir', posix(incompleteRepo)]),
       /missing catalog metadata|missing package archive/
     );
+  });
+
+  check('--sign-key validates path and signs CHECKSUM.SHA256/SHA512 on release build', () => {
+    reject(invoke(['--plan', '--sign-key', 'relative/key.sec']), /must be an absolute path/);
+    reject(invoke(['--plan', '--sign-key', posix(path.join(temp, 'missing.sec'))]), /signing key not found/);
+    const key = path.join(temp, 'release.sec');
+    fs.writeFileSync(key, 'untrusted comment: sec\nSECRET\n');
+    const plan = invoke(['--plan', '--sign-key', posix(key)]);
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.match(plan.stdout, /Release signing: enabled/);
+
+    const build = invoke(['--sign-key', posix(key)], env);
+    assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
+    assert.match(fs.readFileSync(path.join(build.work, 'artifacts/CHECKSUM.SHA256.sig'), 'utf8'), /FAKE_SIG/);
+    assert.match(fs.readFileSync(path.join(build.work, 'artifacts/CHECKSUM.SHA512.sig'), 'utf8'), /FAKE_SIG/);
   });
 
   console.log(`${passed} checks passed; no FreeBSD compilation was performed.`);
