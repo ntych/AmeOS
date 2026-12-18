@@ -45,7 +45,7 @@
 - [x] Валидируемый манифест пакетов `desktop-amd64.pkglist` и установщик `install-desktop-packages.sh`.
 - [ ] Проверить на Xvfb (виртуальный X11 для CI/ВМ) и физ хостах с GPU.
 - [x] Системные уведомления и блокировка экрана (очередь/срочность/DND/spool в `notifications.rs`, экран блокировки, SHA-256 код доступа и OLED-защита от выгорания в `lock.rs`).
-- [ ] Автоматическое включение пакетов в desktop-образ (pkg post-install или build integration).
+- [x] Автоматическое включение пакетов в desktop-образ (`stage-desktop-packages.sh`, интеграция в `build-release.sh` с встраиванием офлайн-репозитория и `bsdinstall` hook `local.post-configure` в `disc1.iso`/`memstick.img`, поддержка `--packages-dir`, `--no-stage-packages` и `--with-rust-bins`).
 
 Критерий: образ загружается в VM, пользователь входит в AmeDE, запускает
 приложения, переключает темы с сохранением выбора и завершает сеанс.

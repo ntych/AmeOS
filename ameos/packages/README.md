@@ -1,44 +1,68 @@
 # AmeOS package manifests
 
-Package manifests are explicit install plans for profiles that use the
-official FreeBSD pkg repository.
+Package manifests define the explicit set of official FreeBSD packages installed
+for profiles with `WITH_PACKAGES=yes`. Console profiles (`base-amd64`,
+`compact-amd64`, `v0.2-b-amd64`) never use package manifests and remain strictly
+offline and package-free.
 
 ## `desktop-amd64.pkglist`
 
-The desktop manifest contains Wayfire, Wayland, Mesa/XWayland, Foot and font
-packages. It is deliberately **not** consumed by `build-release.sh` yet:
-release builds remain offline and reproducible, while package resolution is
-network-dependent and must be performed as a separate installation step.
+Contains Wayfire, Wayland, `seatd`, Mesa/XWayland, Foot and Cyrillic/Latin font
+packages (`dejavu`, `liberation-fonts-ttf`).
 
-Validate the manifest and profile metadata without contacting a repository:
+### 1. Validate manifest and staging plan (any POSIX host, offline)
 
 ```sh
 sh ameos/scripts/check-desktop-packages.sh
-```
-
-On a prepared FreeBSD desktop installation, review the list before installing:
-
-```sh
-pkg install --dry-run $(awk '!/^($|#)/ { print }' \
-  ameos/packages/desktop-amd64.pkglist)
-pkg install $(awk '!/^($|#)/ { print }' \
-  ameos/packages/desktop-amd64.pkglist)
-```
-
-The commands above are intentionally not executed by the build scripts.
-For a read-only plan using the checked-in manifest:
-
-```sh
+sh ameos/scripts/stage-desktop-packages.sh --plan
 sh ameos/scripts/install-desktop-packages.sh --dry-run
 ```
 
-To actually install on a prepared native FreeBSD system, after reviewing the
-plan and repository configuration:
+### 2. Automatic build-time staging and ISO/USB integration (`build-release.sh`)
+
+When building `--profile desktop-amd64`, `ameos/scripts/build-release.sh`:
+
+1. Stages `pkg`, every package in `desktop-amd64.pkglist`, and all transitive
+   dependencies into an isolated offline `pkg` repository via
+   `ameos/scripts/stage-desktop-packages.sh` (using `INSTALL_AS_USER=yes` and a
+   temporary `REPOS_DIR`/`PKG_DBDIR` so the host is never modified).
+2. Embeds the rendered desktop overlay (`overlay.tar`), the staged offline
+   repository (`/usr/ameos/packages/`), the manifest/installer script, and the
+   FreeBSD `bsdinstall` hook (`/usr/libexec/bsdinstall/local.post-configure`)
+   directly into `disc1.iso` and `memstick.img` (with `METALOG` `root:wheel`
+   entries under `NO_ROOT`).
+3. During installation with `bsdinstall`, `local.post-configure` automatically
+   applies `overlay.tar` into the target root, bootstraps `pkg` offline inside
+   the target chroot, installs all desktop packages from the on-disc offline
+   repository without needing network access, and enables `seatd` in
+   `/etc/rc.conf.d/seatd`.
+
+To build a desktop ISO completely offline using a pre-staged package directory
+or without bundling `.pkg` archives:
 
 ```sh
-sh ameos/scripts/install-desktop-packages.sh --apply
+# Pre-staged offline package repo (zero network during release build)
+sh ameos/scripts/stage-desktop-packages.sh --profile desktop-amd64 --destdir /var/tmp/ameos-pkgs
+sh ameos/scripts/build-release.sh --profile desktop-amd64 --packages-dir /var/tmp/ameos-pkgs --workdir /var/tmp/ameos-desktop-001
+
+# Offline desktop media without bundled .pkg archives (overlay + post-boot helper)
+sh ameos/scripts/build-release.sh --profile desktop-amd64 --no-stage-packages --workdir /var/tmp/ameos-desktop-002
+
+# Also compile and bundle ame-loader and amede binaries into overlay.tar
+sh ameos/scripts/build-release.sh --profile desktop-amd64 --with-rust-bins --workdir /var/tmp/ameos-desktop-003
 ```
 
-`--apply` is the only mode that calls `pkg install --yes`; it is rejected on
-non-FreeBSD hosts. Console profiles do not use this manifest and remain
-package-free.
+### 3. Manual / post-boot installation on a prepared FreeBSD system
+
+```sh
+# Read-only plan
+sh ameos/scripts/install-desktop-packages.sh --dry-run
+
+# Online installation from the configured official FreeBSD repository
+sh ameos/scripts/install-desktop-packages.sh --apply
+
+# Offline installation from a staged repository into / or a mounted target /mnt
+sh ameos/scripts/install-desktop-packages.sh --apply --repo-dir /usr/ameos/packages --rootdir /mnt
+```
+
+`--apply` is the only mode that mutates packages and requires native FreeBSD.

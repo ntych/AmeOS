@@ -28,6 +28,16 @@ on:
         required: false
         default: false
         type: boolean
+      stage_packages:
+        description: 'Stage official FreeBSD desktop packages into ISO/USB (desktop-amd64 only)'
+        required: false
+        default: true
+        type: boolean
+      with_rust_bins:
+        description: 'Compile and bundle ame-loader (and amede on desktop) into overlay.tar'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -56,14 +66,25 @@ jobs:
         env:
           PROFILE: ${{ inputs.profile }}
           JOBS: ${{ inputs.jobs }}
+          STAGE_PACKAGES: ${{ inputs.stage_packages }}
+          WITH_RUST_BINS: ${{ inputs.with_rust_bins }}
         run: |
           work_parent=$(mktemp -d "${TMPDIR:-/tmp}/ameos-plan.XXXXXX")
           trap 'rm -rf "$work_parent"' EXIT INT TERM
+          extra_flags=""
+          if [ "$PROFILE" = desktop-amd64 ] && [ "$STAGE_PACKAGES" = false ]; then
+            extra_flags="$extra_flags --no-stage-packages"
+          fi
+          if [ "$WITH_RUST_BINS" = true ]; then
+            extra_flags="$extra_flags --with-rust-bins"
+          fi
+          # shellcheck disable=SC2086
           sh ameos/scripts/build-release.sh \
             --plan \
             --profile "$PROFILE" \
             --workdir "$work_parent/build" \
-            --jobs "$JOBS"
+            --jobs "$JOBS" \
+            $extra_flags
           mkdir -p "$work_parent/overlay"
           sh ameos/scripts/apply-overlay.sh \
             --profile "$PROFILE" \
@@ -105,21 +126,43 @@ jobs:
         env:
           PROFILE: ${{ inputs.profile }}
           JOBS: ${{ inputs.jobs }}
+          STAGE_PACKAGES: ${{ inputs.stage_packages }}
+          WITH_RUST_BINS: ${{ inputs.with_rust_bins }}
         run: |
+          extra_flags=""
+          if [ "$PROFILE" = desktop-amd64 ] && [ "$STAGE_PACKAGES" = false ]; then
+            extra_flags="$extra_flags --no-stage-packages"
+          fi
+          if [ "$WITH_RUST_BINS" = true ]; then
+            extra_flags="$extra_flags --with-rust-bins"
+          fi
+          # shellcheck disable=SC2086
           sh ameos/scripts/build-release.sh \
             --plan \
             --profile "$PROFILE" \
             --workdir "$WORKDIR" \
-            --jobs "$JOBS"
+            --jobs "$JOBS" \
+            $extra_flags
       - name: Build release media and staged overlay
         env:
           PROFILE: ${{ inputs.profile }}
           JOBS: ${{ inputs.jobs }}
+          STAGE_PACKAGES: ${{ inputs.stage_packages }}
+          WITH_RUST_BINS: ${{ inputs.with_rust_bins }}
         run: |
+          extra_flags=""
+          if [ "$PROFILE" = desktop-amd64 ] && [ "$STAGE_PACKAGES" = false ]; then
+            extra_flags="$extra_flags --no-stage-packages"
+          fi
+          if [ "$WITH_RUST_BINS" = true ]; then
+            extra_flags="$extra_flags --with-rust-bins"
+          fi
+          # shellcheck disable=SC2086
           sh ameos/scripts/build-release.sh \
             --profile "$PROFILE" \
             --workdir "$WORKDIR" \
-            --jobs "$JOBS"
+            --jobs "$JOBS" \
+            $extra_flags
       - name: List artifacts
         run: |
           ls -lh "$WORKDIR/artifacts/"
