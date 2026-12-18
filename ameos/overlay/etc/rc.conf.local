@@ -5,6 +5,9 @@
 
 hostname="ameos"
 
+# Keep /var/run/os-release from being overwritten with stock FreeBSD metadata
+osrelease_enable="NO"
+
 # Clock
 ntpd_enable="YES"
 ntpd_flags="-g"
@@ -15,6 +18,8 @@ zfs_enable="YES"
 # AmeOS interactive bootloader
 # Uncomment to enable automatic boot menu at startup:
 # ame_loader_enable="YES"
+# Seconds before the menu boots the current kernel on its own (0 = wait):
+# ame_loader_timeout="5"
 
 # Disable services that waste RAM on a minimal console image
 sendmail_enable="NONE"
