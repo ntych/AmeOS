@@ -51,7 +51,7 @@ pub fn draw(theme: Theme, width: u32, height: u32, buffer: &mut [u32]) {
             let ring = (1.0 - (distance - 0.154).abs() * height_px).max(0.0) * 0.22;
             color = mix(color, theme.accent(), ring);
             let seed = (x as u32).wrapping_mul(0x9e37_79b9) ^ (y as u32).wrapping_mul(0x85eb_ca6b);
-            if t < 0.53 && distance > 0.16 && seed % 2473 == 0 {
+            if t < 0.53 && distance > 0.16 && seed.is_multiple_of(2473) {
                 color = mix(color, theme.accent(), 0.42);
             }
             for (edge, ridge) in hills[x].into_iter().zip(ridges) {
