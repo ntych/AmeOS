@@ -110,6 +110,18 @@ if [ "$with_packages" = yes ]; then
 	[ -f "$pkg_manifest" ]    || fail "desktop profile requires package manifest: $pkg_manifest"
 	case "$pkg_abi" in *[!A-Za-z0-9:._-]*) fail "invalid PKG_ABI: $pkg_abi" ;; esac
 	case "$pkg_repo_branch" in *[!A-Za-z0-9._-]*) fail "invalid PKG_REPO_BRANCH: $pkg_repo_branch" ;; esac
+	# Validate manifest entries upfront (reject empty manifests and option-like names).
+	manifest_count=0
+	while IFS= read -r mline || [ -n "$mline" ]; do
+		case "$mline" in
+		''|[[:space:]]*|'#'*) continue ;;
+		esac
+		case "$mline" in
+		-*|*[!A-Za-z0-9+_.-]*) fail "invalid package name in $pkg_manifest: $mline" ;;
+		esac
+		manifest_count=$((manifest_count + 1))
+	done < "$pkg_manifest"
+	[ "$manifest_count" -gt 0 ] || fail "package manifest is empty: $pkg_manifest"
 	if [ -n "$packages_dir" ]; then
 		case "$packages_dir" in
 		/*) ;;
@@ -122,8 +134,10 @@ if [ "$with_packages" = yes ]; then
 		while [ "$packages_dir" != / ] && [ "${packages_dir%/}" != "$packages_dir" ]; do
 			packages_dir=${packages_dir%/}
 		done
-		[ -d "$packages_dir/$pkg_abi" ] || fail "pre-staged package repo missing $pkg_abi: $packages_dir"
-		[ -f "$packages_dir/$pkg_abi/Latest/pkg.pkg" ] || fail "pre-staged package repo missing Latest/pkg.pkg: $packages_dir/$pkg_abi"
+		[ -d "$packages_dir" ] || fail "pre-staged package repo directory not found: $packages_dir"
+		packages_dir=$(cd "$packages_dir" && pwd -P)
+		sh "$root/ameos/scripts/stage-desktop-packages.sh" \
+			--verify --profile "$profile" --destdir "$packages_dir" >/dev/null
 	fi
 else
 	[ -z "$packages_dir" ] || fail '--packages-dir is only valid for desktop profiles (WITH_PACKAGES=yes)'
@@ -209,6 +223,7 @@ if [ "$with_packages" = yes ]; then
 	command -v mtree >/dev/null 2>&1 || fail 'missing host tool: mtree'
 	if [ "$no_stage_packages" = no ] && [ -z "$packages_dir" ]; then
 		command -v pkg >/dev/null 2>&1 || fail 'missing host tool: pkg (or pass --packages-dir / --no-stage-packages)'
+		pkg -N >/dev/null 2>&1 || fail 'pkg is not bootstrapped on this build host; run pkg bootstrap first or pass --packages-dir / --no-stage-packages'
 	fi
 fi
 if [ "$with_rust_bins" = yes ]; then
@@ -303,10 +318,16 @@ stage_overlay()
 		--destdir "$workdir/overlay" > "$workdir/overlay.log" 2>&1
 	if [ "$with_rust_bins" = yes ]; then
 		printf 'Building Rust binaries into overlay; log: %s/rust-bins.log\n' "$workdir"
-		sh "$src/ameos/scripts/build-loader.sh" \
+		rust_offline_flag=
+		# Console profiles and desktop builds using --no-stage-packages or
+		# --packages-dir are documented offline builds: never fetch from crates.io.
+		if [ "$with_packages" != yes ] || [ "$no_stage_packages" = yes ] || [ -n "$packages_dir" ]; then
+			rust_offline_flag=--offline
+		fi
+		sh "$src/ameos/scripts/build-loader.sh" $rust_offline_flag \
 			--destdir "$workdir/overlay" > "$workdir/rust-bins.log" 2>&1
 		if [ "$with_packages" = yes ]; then
-			sh "$src/ameos/scripts/build-desktop.sh" \
+			sh "$src/ameos/scripts/build-desktop.sh" $rust_offline_flag \
 				--destdir "$workdir/overlay" >> "$workdir/rust-bins.log" 2>&1
 		fi
 	fi
@@ -358,8 +379,8 @@ if [ "$with_packages" = yes ]; then
 				--profile "$profile" \
 				--destdir "$workdir/packages" > "$workdir/packages.log" 2>&1
 		fi
-		[ -d "$workdir/packages/$pkg_abi" ] || fail "staged packages missing ABI directory: $pkg_abi"
-		[ -f "$workdir/packages/$pkg_abi/Latest/pkg.pkg" ] || fail 'staged packages missing Latest/pkg.pkg'
+		sh "$src/ameos/scripts/stage-desktop-packages.sh" \
+			--verify --profile "$profile" --destdir "$workdir/packages" >> "$workdir/packages.log" 2>&1
 		if [ -f "$workdir/packages/PACKAGES-MANIFEST.txt" ]; then
 			cp "$workdir/packages/PACKAGES-MANIFEST.txt" "$workdir/artifacts/PACKAGES-MANIFEST.txt"
 		fi
@@ -402,7 +423,7 @@ EOF
 
 	mtree -c -p "$media_payload" > "$workdir/ameos-media.mtree.raw"
 	mtree -C -k type,mode,link,size < "$workdir/ameos-media.mtree.raw" > "$workdir/ameos-media.mtree.spec"
-	awk 'NF { sub(/^\./, "./usr/ameos"); print $0 " uname=root gname=wheel" }' \
+	awk 'NF && $0 !~ /^#/ { sub(/^\./, "./usr/ameos"); print $0 " uname=root gname=wheel" }' \
 		< "$workdir/ameos-media.mtree.spec" >> "$rel_obj/disc1/METALOG"
 	printf '%s\n' './usr/libexec/bsdinstall/local.post-configure type=file uname=root gname=wheel mode=0755' \
 		>> "$rel_obj/disc1/METALOG"

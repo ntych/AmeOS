@@ -3,7 +3,8 @@
 # /etc/rc.conf — that file is not part of the overlay and will not be
 # overwritten on upgrade.
 
-hostname="ameos"
+# Default hostname only when /etc/rc.conf has not already configured one.
+: "${hostname:=ameos}"
 
 # Keep /var/run/os-release from being overwritten with stock FreeBSD metadata
 osrelease_enable="NO"

@@ -6,11 +6,12 @@
 # target platform (native FreeBSD) and installed over the overlay result.
 #
 # Usage:
-#   sh ameos/scripts/build-desktop.sh [--plan|--dry-run] [--destdir DIR]
+#   sh ameos/scripts/build-desktop.sh [--plan|--dry-run] [--offline] [--destdir DIR]
 #
 # Options:
 #   --plan, --dry-run  Print the build and install steps without changing
 #                      anything (works on any POSIX host).
+#   --offline          Pass --offline to cargo (fail if crates are not cached).
 #   --destdir DIR      Absolute root to install into (default: /). The
 #                      directory must already exist.
 #   --help             Show this message.
@@ -23,12 +24,14 @@ usage() {
 }
 
 plan=no
+offline=no
 destdir=/
 destdir_given=no
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
     --plan|--dry-run) plan=yes; shift ;;
+    --offline) offline=yes; shift ;;
     --destdir)
         [ "$#" -ge 2 ] || fail "missing value for $1"
         destdir=$2
@@ -60,7 +63,11 @@ dest_prefix="${destdir%/}"
 dest="$dest_prefix/usr/local/bin/amede"
 built="$root/ameos/target/release/amede"
 
-printf 'build-desktop: cargo build --release --locked --manifest-path ameos/Cargo.toml -p amede\n'
+if [ "$offline" = yes ]; then
+    printf 'build-desktop: cargo build --release --locked --offline --manifest-path ameos/Cargo.toml -p amede\n'
+else
+    printf 'build-desktop: cargo build --release --locked --manifest-path ameos/Cargo.toml -p amede\n'
+fi
 printf 'build-desktop: install -m 0755 %s -> %s\n' "ameos/target/release/amede" "$dest"
 
 if [ "$plan" = yes ]; then
@@ -72,7 +79,12 @@ fi
 command -v cargo >/dev/null 2>&1 || fail 'cargo is required'
 
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET
-cargo build --release --locked --manifest-path "$manifest" -p amede
+if [ "$offline" = yes ]; then
+    cargo build --release --locked --offline --manifest-path "$manifest" -p amede \
+        || fail 'offline cargo build failed; ensure required crates are cached in CARGO_HOME'
+else
+    cargo build --release --locked --manifest-path "$manifest" -p amede
+fi
 [ -f "$built" ] || fail "build did not produce $built"
 
 mkdir -p "$(dirname -- "$dest")"

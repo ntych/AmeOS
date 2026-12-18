@@ -114,7 +114,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     ''|[[:space:]]*|'#'*) continue ;;
     esac
     case "$line" in
-    *[!A-Za-z0-9+_.-]*) fail "invalid package name in $manifest: $line" ;;
+    -*|*[!A-Za-z0-9+_.-]*) fail "invalid package name in $manifest: $line" ;;
     esac
     if [ -n "$packages" ]; then
         packages="${packages}
@@ -149,7 +149,7 @@ fi
 [ -d "$rootdir" ] || fail "target root directory does not exist: $rootdir"
 
 # Keep the package list as separate argv entries; do not pass it through eval.
-# Package names were validated above against [A-Za-z0-9+_.-].
+# Package names were validated above against [A-Za-z0-9+_.-] without leading '-'.
 set -f
 # shellcheck disable=SC2086
 set -- $packages
@@ -160,15 +160,15 @@ if [ -z "$repo_dir" ]; then
     # pkg itself resolves dependencies and verifies repository signatures.
     if [ "$rootdir" = / ]; then
         if [ -n "$abi" ]; then
-            pkg -o "ABI=$abi" install --yes "$@"
+            pkg -o "ABI=$abi" install --yes -- "$@"
         else
-            pkg install --yes "$@"
+            pkg install --yes -- "$@"
         fi
     else
         if [ -n "$abi" ]; then
-            pkg --rootdir "$rootdir" -o "ABI=$abi" install --yes "$@"
+            pkg --rootdir "$rootdir" -o "ABI=$abi" install --yes -- "$@"
         else
-            pkg --rootdir "$rootdir" install --yes "$@"
+            pkg --rootdir "$rootdir" install --yes -- "$@"
         fi
     fi
     printf '%s\n' 'Desktop packages installed.'
@@ -176,6 +176,14 @@ if [ -z "$repo_dir" ]; then
 fi
 
 # ── Offline installation from a staged repository (--repo-dir) ────────────────
+# Detect ABI strictly offline first so a fresh host with only the /usr/sbin/pkg
+# bootstrap shim never triggers an implicit online bootstrap.
+if [ -z "$abi" ] && [ -f "$repo_dir/PACKAGES-MANIFEST.txt" ]; then
+    abi=$(sed -n 's/^pkg_abi=//p' "$repo_dir/PACKAGES-MANIFEST.txt" | head -n 1)
+fi
+if [ -z "$abi" ] && [ -f "$repo_dir/../profile.env" ]; then
+    abi=$(sed -n 's/^PKG_ABI=//p' "$repo_dir/../profile.env" | head -n 1)
+fi
 if [ -z "$abi" ]; then
     profile_conf="$root/ameos/profiles/desktop-amd64.conf"
     if [ -f "$profile_conf" ]; then
@@ -184,7 +192,21 @@ if [ -z "$abi" ]; then
         abi="${PKG_ABI:-}"
     fi
 fi
-if [ -z "$abi" ] && command -v pkg >/dev/null 2>&1; then
+if [ -z "$abi" ]; then
+    # Fall back to a unique staged ABI directory containing Latest/pkg.pkg.
+    abi_matches=0
+    abi_candidate=
+    for entry in "$repo_dir"/*; do
+        if [ -d "$entry" ] && [ -f "$entry/Latest/pkg.pkg" ]; then
+            abi_candidate=$(basename "$entry")
+            abi_matches=$((abi_matches + 1))
+        fi
+    done
+    if [ "$abi_matches" -eq 1 ]; then
+        abi="$abi_candidate"
+    fi
+fi
+if [ -z "$abi" ] && command -v pkg >/dev/null 2>&1 && pkg -N >/dev/null 2>&1; then
     abi=$(pkg config ABI 2>/dev/null || true)
 fi
 [ -n "$abi" ] || fail 'could not determine PKG_ABI for offline repo (pass --abi ABI)'
@@ -236,7 +258,7 @@ if [ "$rootdir" = / ]; then
     env ASSUME_ALWAYS_YES=yes REPO_AUTOUPDATE=no \
         "$pkg_bin" -o "ABI=$abi" -o "REPOS_DIR=$tmp_repos" update -f
     env ASSUME_ALWAYS_YES=yes REPO_AUTOUPDATE=no \
-        "$pkg_bin" -o "ABI=$abi" -o "REPOS_DIR=$tmp_repos" install --yes --no-repo-update "$@"
+        "$pkg_bin" -o "ABI=$abi" -o "REPOS_DIR=$tmp_repos" install --yes --no-repo-update -- "$@"
 else
     # Installing into a mounted target root (e.g. /mnt from a read-only Live ISO):
     # bootstrap pkg INSIDE the target chroot using a file literally named pkg.pkg
@@ -257,7 +279,7 @@ else
     env ASSUME_ALWAYS_YES=yes REPO_AUTOUPDATE=no \
         "$target_pkg_static" --rootdir "$rootdir" -o "ABI=$abi" -o "REPOS_DIR=$tmp_repos" update -f
     env ASSUME_ALWAYS_YES=yes REPO_AUTOUPDATE=no \
-        "$target_pkg_static" --rootdir "$rootdir" -o "ABI=$abi" -o "REPOS_DIR=$tmp_repos" install --yes --no-repo-update "$@"
+        "$target_pkg_static" --rootdir "$rootdir" -o "ABI=$abi" -o "REPOS_DIR=$tmp_repos" install --yes --no-repo-update -- "$@"
 fi
 
 printf '%s\n' 'Desktop packages installed.'

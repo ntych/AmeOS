@@ -236,37 +236,59 @@ else
   cat
 fi`);
   tool('pkg', `
+if [ "\${1:-}" = -N ]; then
+  if [ "\${AMEOS_TEST_PKG_UNBOOTSTRAPPED:-no}" = yes ]; then exit 1; fi
+  exit 0
+fi
 printf '%s\\n' "$*" >> "\${AMEOS_TEST_PKG_CALLS:-/dev/null}"
 out_dir=
 subcmd=
 while [ "$#" -gt 0 ]; do
   case "$1" in
   -o) shift 2 ;;
-  update|fetch|rquery|repo) subcmd=$1; shift; break ;;
+  update|fetch|rquery|repo|install) subcmd=$1; shift; break ;;
   *) shift ;;
   esac
 done
 case "$subcmd" in
 fetch)
+  after_dd=no
   while [ "$#" -gt 0 ]; do
-    case "$1" in
-    -o) out_dir=$2; shift 2 ;;
-    -*) shift ;;
-    *)
-      mkdir -p "$out_dir/All"
-      if [ "$1" = pkg ]; then
-        printf 'fake-pkg\\n' > "$out_dir/All/pkg-2.0.0.pkg"
-      else
-        printf 'fake-%s\\n' "$1" > "$out_dir/All/$1-1.0.pkg"
-      fi
-      shift
-      ;;
-    esac
+    if [ "$after_dd" = no ]; then
+      case "$1" in
+      --) after_dd=yes; shift; continue ;;
+      -o) out_dir=$2; shift 2; continue ;;
+      -*) shift; continue ;;
+      esac
+    fi
+    mkdir -p "$out_dir/All/Hashed"
+    if [ "$1" = pkg ]; then
+      printf 'fake-pkg\\n' > "$out_dir/All/Hashed/pkg-2.9.4~2\\$xgeu1xbn.pkg"
+    else
+      printf 'fake-%s\\n' "$1" > "$out_dir/All/Hashed/$1-1.0~abcd1234.pkg"
+    fi
+    shift
   done
   ;;
-rquery) echo "pkg-2.0.0" ;;
+rquery) echo "pkg-2.9.4" ;;
 repo) mkdir -p "$1"; printf 'catalog\\n' > "$1/packagesite.pkg" ;;
+install) exit 0 ;;
 esac`);
+  tool('cargo', `
+printf '%s\\n' "$*" >> "\${AMEOS_TEST_CARGO_CALLS:-/dev/null}"
+manifest=
+pkg=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+  --manifest-path) manifest=$2; shift 2 ;;
+  -p) pkg=$2; shift 2 ;;
+  *) shift ;;
+  esac
+done
+target_dir="$(dirname "$manifest")/target/release"
+mkdir -p "$target_dir"
+printf 'fake-bin-%s\\n' "$pkg" > "$target_dir/$pkg"
+chmod 755 "$target_dir/$pkg"`);
   const calls = path.join(temp, 'calls.txt');
   const env = {
     AMEOS_TEST_BIN: posix(bin),
@@ -389,23 +411,44 @@ esac`);
     assert.equal(fs.existsSync(pkgCalls), true);
   });
 
-  check('desktop build with --no-stage-packages stays offline while still embedding overlay and hook', () => {
+  check('desktop build with --no-stage-packages and --with-rust-bins stays offline (cargo --offline) and validates --packages-dir', () => {
     fs.writeFileSync(calls, '');
     const pkgCalls = path.join(temp, 'nostage-pkg-calls.txt');
-    const result = invoke(['--profile', 'desktop-amd64', '--no-stage-packages'], {
+    const cargoCalls = path.join(temp, 'nostage-cargo-calls.txt');
+    // Ensure Cargo.toml exists inside the fixture snapshot for --with-rust-bins
+    write('ameos/Cargo.toml', '[workspace]\nmembers = []\n');
+    git('add', 'ameos/Cargo.toml');
+    git('commit', '-qm', 'add dummy Cargo.toml for rust-bins test');
+
+    const result = invoke(['--profile', 'desktop-amd64', '--no-stage-packages', '--with-rust-bins'], {
       ...env,
       AMEOS_TEST_PKG_CALLS: posix(pkgCalls),
+      AMEOS_TEST_CARGO_CALLS: posix(cargoCalls),
     });
     const pkgLogFile = path.join(result.work, 'packages.log');
     const pkgLogText = fs.existsSync(pkgLogFile) ? fs.readFileSync(pkgLogFile, 'utf8') : '';
-    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}\n--- packages.log ---\n${pkgLogText}`);
+    const rustLogFile = path.join(result.work, 'rust-bins.log');
+    const rustLogText = fs.existsSync(rustLogFile) ? fs.readFileSync(rustLogFile, 'utf8') : '';
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}\n--- packages.log ---\n${pkgLogText}\n--- rust-bins.log ---\n${rustLogText}`);
     assert.equal(fs.existsSync(pkgCalls), false);
+    const cargoLog = fs.readFileSync(cargoCalls, 'utf8');
+    assert.match(cargoLog, /--locked --offline .*-p ame-loader/);
+    assert.match(cargoLog, /--locked --offline .*-p amede/);
     const disc1 = path.join(result.work, 'obj/release/disc1');
     assert.equal(fs.existsSync(path.join(disc1, 'usr/ameos/overlay.tar')), true);
     assert.equal(fs.existsSync(path.join(disc1, 'usr/libexec/bsdinstall/local.post-configure')), true);
     assert.equal(fs.existsSync(path.join(disc1, 'usr/ameos/packages')), false);
     const profileEnv = fs.readFileSync(path.join(disc1, 'usr/ameos/profile.env'), 'utf8');
     assert.match(profileEnv, /STAGED_PACKAGES=no/);
+
+    // Incomplete --packages-dir (missing catalog & packages) must be rejected upfront
+    const incompleteRepo = path.join(temp, 'incomplete-prestaged');
+    fs.mkdirSync(path.join(incompleteRepo, desktopAbi, 'Latest'), { recursive: true });
+    fs.writeFileSync(path.join(incompleteRepo, desktopAbi, 'Latest/pkg.pkg'), 'stub\n');
+    reject(
+      invoke(['--plan', '--profile', 'desktop-amd64', '--packages-dir', posix(incompleteRepo)]),
+      /missing catalog metadata|missing package archive/
+    );
   });
 
   console.log(`${passed} checks passed; no FreeBSD compilation was performed.`);

@@ -6,11 +6,12 @@
 # target platform (native FreeBSD) and installed over the overlay result.
 #
 # Usage:
-#   sh ameos/scripts/build-loader.sh [--plan] [--destdir DIR]
+#   sh ameos/scripts/build-loader.sh [--plan] [--offline] [--destdir DIR]
 #
 # Options:
 #   --plan, --dry-run  Print the build and install steps without changing
 #                      anything (works on any POSIX host).
+#   --offline          Pass --offline to cargo (fail if crates are not cached).
 #   --destdir DIR      Absolute root to install into (default: /). The
 #                      directory must already exist.
 #   --help             Show this message.
@@ -23,12 +24,14 @@ usage() {
 }
 
 plan=no
+offline=no
 destdir=/
 destdir_given=no
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
     --plan|--dry-run) plan=yes; shift ;;
+    --offline) offline=yes; shift ;;
     --destdir)
         [ "$#" -ge 2 ] || fail "missing value for $1"
         destdir=$2
@@ -61,7 +64,11 @@ dest_prefix="${destdir%/}"
 dest="$dest_prefix/usr/local/sbin/ame-loader"
 built="$root/ameos/target/release/ame-loader"
 
-printf 'build-loader: cargo build --release --locked --manifest-path ameos/Cargo.toml -p ame-loader\n'
+if [ "$offline" = yes ]; then
+    printf 'build-loader: cargo build --release --locked --offline --manifest-path ameos/Cargo.toml -p ame-loader\n'
+else
+    printf 'build-loader: cargo build --release --locked --manifest-path ameos/Cargo.toml -p ame-loader\n'
+fi
 printf 'build-loader: install -m 0755 %s -> %s\n' "ameos/target/release/ame-loader" "$dest"
 
 if [ "$plan" = yes ]; then
@@ -74,7 +81,12 @@ command -v cargo >/dev/null 2>&1 || fail 'cargo is required'
 
 # Build into the workspace host target directory, whatever the caller exported.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET
-cargo build --release --locked --manifest-path "$manifest" -p ame-loader
+if [ "$offline" = yes ]; then
+    cargo build --release --locked --offline --manifest-path "$manifest" -p ame-loader \
+        || fail 'offline cargo build failed; ensure required crates are cached in CARGO_HOME'
+else
+    cargo build --release --locked --manifest-path "$manifest" -p ame-loader
+fi
 [ -f "$built" ] || fail "build did not produce $built"
 
 mkdir -p "$(dirname -- "$dest")"
