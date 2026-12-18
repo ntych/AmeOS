@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: BSD-2-Clause
+
+[package]
+name = "ame-led"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "BSD-2-Clause"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kmod)'] }
