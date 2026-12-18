@@ -1,0 +1,400 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Manage Wayfire display outputs, resolutions, multi-monitor positions, and
+# fractional HiDPI scaling for AmeOS (persisted in Wayfire's `[output:<name>]`
+# sections and optionally applied live via `wlr-randr`).
+#
+# Usage:
+#   ame-display [list | status]
+#   ame-display set <OUTPUT> [--mode WxH[@Hz]] [--scale FACTOR]
+#                   [--position X,Y] [--transform normal|90|180|270]
+#                   [--apply] [--dry-run]
+#   ame-display reset <OUTPUT> [--dry-run]
+#
+# Options (before or after subcommand):
+#   --wayfire-default PATH  Override AMEOS_WAYFIRE_DEFAULT
+#   --mode WxH[@Hz]         Display mode, e.g. 1920x1080 or 2560x1440@144 (or auto)
+#   --scale FACTOR          HiDPI scale factor in 0.5..=3.0 (e.g. 1.0, 1.25, 1.5, 2.0)
+#   --position X,Y          Output position in Wayfire layout (e.g. 0,0 or 1920,0)
+#   --transform VAL         Rotation: normal, 90, 180, 270
+#   --apply                 Also apply immediately to the live session via wlr-randr
+#   --dry-run               Print planned updates without writing configs or running wlr-randr
+#   -h, --help              Show this help
+set -eu
+export LC_ALL=C
+
+fail() { printf 'ame-display: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '3,/^set -eu/{ /^set -eu/d; s/^# \{0,1\}//; p; }' "$0"
+}
+
+wayfire_default=${AMEOS_WAYFIRE_DEFAULT:-/etc/xdg/wayfire/wayfire-amede.ini}
+wlr_randr_bin=${AMEOS_WLR_RANDR_BIN:-wlr-randr}
+
+command=
+output_name=
+mode_arg=
+scale_arg=
+pos_arg=
+transform_arg=
+apply_live=no
+dry_run=no
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --wayfire-default|--mode|--scale|--position|--transform)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing value for $1"
+        case "$1" in
+        --wayfire-default) wayfire_default=$2 ;;
+        --mode) mode_arg=$2 ;;
+        --scale) scale_arg=$2 ;;
+        --position) pos_arg=$2 ;;
+        --transform) transform_arg=$2 ;;
+        esac
+        shift 2
+        ;;
+    --apply) apply_live=yes; shift ;;
+    --dry-run) dry_run=yes; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) fail "unknown option: $1" ;;
+    *)
+        if [ -z "$command" ]; then
+            command=$1
+        elif [ -z "$output_name" ]; then
+            output_name=$1
+        else
+            fail "unexpected argument: $1"
+        fi
+        shift
+        ;;
+    esac
+done
+
+[ -n "$command" ] || command=status
+
+config=${XDG_CONFIG_HOME:-${HOME:?set XDG_CONFIG_HOME or HOME}/.config}
+config=${config%/}
+wayfire=$config/wayfire
+
+validate_output_name() {
+    case "$1" in
+    ''|-*|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 64 ] || return 1
+    return 0
+}
+
+validate_mode() {
+    case "$1" in
+    auto) return 0 ;;
+    esac
+    awk -v m="$1" 'BEGIN { exit !(m ~ /^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}(@[1-9][0-9]{1,3}(\.[0-9]{1,3})?)?$/) }'
+}
+
+validate_scale() {
+    case "$1" in
+    ''|*[!0-9.]*|.*|*.|*.*.*) return 1 ;;
+    esac
+    awk -v s="$1" 'BEGIN { exit !(s + 0 >= 0.5 && s + 0 <= 3.0) }'
+}
+
+validate_position() {
+    awk -v p="$1" 'BEGIN { exit !(p ~ /^-?[0-9]{1,5},-?[0-9]{1,5}$/) }'
+}
+
+validate_transform() {
+    case "$1" in
+    normal|90|180|270) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+active_wayfire_read_path() {
+    wf_env=${WAYFIRE_CONFIG_FILE:-}
+    if [ -n "$wf_env" ] && [ -f "$wf_env" ] &&
+        [ "$wf_env" != "$wayfire_default" ] && [ ! "$wf_env" -ef "$wayfire_default" ]; then
+        printf '%s' "$wf_env"
+    elif [ -f "$wayfire/wayfire.ini" ]; then
+        printf '%s' "$wayfire/wayfire.ini"
+    elif [ -f "$wayfire/wayfire-amede.ini" ]; then
+        printf '%s' "$wayfire/wayfire-amede.ini"
+    elif [ -f "$wayfire_default" ]; then
+        printf '%s' "$wayfire_default"
+    fi
+}
+
+list_configured_outputs() {
+    wf_file=$1
+    [ -f "$wf_file" ] && [ -r "$wf_file" ] || return 0
+    awk '
+        {
+            if ($0 ~ /^[[:blank:]]*\[[^]]+\][[:blank:]]*(#.*)?$/) {
+                sec = $0
+                sub(/#.*$/, "", sec)
+                sub(/^[[:blank:]]*\[/, "", sec)
+                sub(/\][[:blank:]]*$/, "", sec)
+                gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", sec)
+                if (sec ~ /^output:[^[:space:]]+$/) {
+                    cur = substr(sec, 8)
+                    if (!(cur in seen)) {
+                        seen[cur] = 1
+                        order[++n] = cur
+                    }
+                } else {
+                    cur = ""
+                }
+                next
+            }
+            if (cur == "" || $0 ~ /^[[:blank:]]*[#;]/ || !index($0, "=")) next
+            k = $0; sub(/=.*/, "", k); gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", k)
+            v = $0; sub(/^[^=]*=/, "", v); sub(/[[:blank:]]+[#;].*$/, "", v); gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", v)
+            if (k == "mode" || k == "scale" || k == "position" || k == "transform") {
+                val[cur, k] = v
+            }
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                o = order[i]
+                printf "%s  mode=%s  scale=%s  position=%s  transform=%s\n", \
+                    o, \
+                    ((o, "mode") in val ? val[o, "mode"] : "auto"), \
+                    ((o, "scale") in val ? val[o, "scale"] : "1.0"), \
+                    ((o, "position") in val ? val[o, "position"] : "auto"), \
+                    ((o, "transform") in val ? val[o, "transform"] : "normal")
+            }
+        }' < "$wf_file"
+}
+
+tmp=
+cleanup() { if [ -n "$tmp" ]; then rm -f "$tmp"; fi; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+write_file() {
+    dest=$1
+    shift
+    [ ! -d "$dest" ] || fail "expected a file: $dest"
+    tmp=$(mktemp "${dest%/*}/.ame-display.XXXXXX")
+    if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+        cp -p "$dest" "$tmp" 2>/dev/null || true
+    fi
+    "$@" > "$tmp"
+    mv -f "$tmp" "$dest"
+    tmp=
+}
+
+resolve_write_target() {
+    wf_env=${WAYFIRE_CONFIG_FILE:-}
+    target=
+    base_src=
+    if [ -n "$wf_env" ] && { [ -L "$wf_env" ] || [ -f "$wf_env" ]; } &&
+        [ "$wf_env" != "$wayfire_default" ] && [ ! "$wf_env" -ef "$wayfire_default" ]; then
+        case "$wf_env" in /*) target=$wf_env ;; *) target=./$wf_env ;; esac
+        base_src=$target
+    elif [ -L "$wayfire/wayfire.ini" ] || [ -f "$wayfire/wayfire.ini" ]; then
+        target=$wayfire/wayfire.ini
+        base_src=$target
+    elif { [ -L "$wayfire/wayfire-amede.ini" ] || [ -f "$wayfire/wayfire-amede.ini" ]; } &&
+        [ ! "$wayfire/wayfire-amede.ini" -ef "$wayfire_default" ]; then
+        target=$wayfire/wayfire-amede.ini
+        base_src=$target
+    elif [ -f "$wayfire_default" ]; then
+        target=$wayfire/wayfire.ini
+        base_src=$wayfire_default
+    else
+        target=$wayfire/wayfire.ini
+        base_src=
+    fi
+
+    if [ -L "$target" ]; then
+        fail "refusing to replace symlinked Wayfire config: $target"
+    fi
+    if [ -e "$target" ]; then
+        if [ "$target" -ef "$wayfire_default" ] || [ ! -w "$target" ] || [ ! -w "${target%/*}/" ]; then
+            fail "Wayfire config is protected/read-only: $target"
+        fi
+    fi
+}
+
+update_output_section() {
+    src_file=$1
+    awk -v target_sec="output:$output_name" \
+        -v mode_v="$mode_arg" \
+        -v scale_v="$scale_arg" \
+        -v pos_v="$pos_arg" \
+        -v tr_v="$transform_arg" '
+        BEGIN {
+            if (mode_v != "") want["mode"] = mode_v
+            if (scale_v != "") want["scale"] = scale_v
+            if (pos_v != "") want["position"] = pos_v
+            if (tr_v != "") want["transform"] = tr_v
+            keys[1] = "mode"; keys[2] = "scale"; keys[3] = "position"; keys[4] = "transform"
+        }
+        function flush_missing(    i, k) {
+            if (!in_target) return
+            for (i = 1; i <= 4; i++) {
+                k = keys[i]
+                if ((k in want) && !written[k]) {
+                    print k " = " want[k]
+                    written[k] = 1
+                }
+            }
+        }
+        /^[[:space:]]*$/ { blanks = blanks $0 "\n"; next }
+        {
+            if ($0 ~ /^[[:blank:]]*\[[^]]+\][[:blank:]]*(#.*)?$/) {
+                flush_missing()
+                sec = $0
+                sub(/#.*$/, "", sec)
+                sub(/^[[:blank:]]*\[/, "", sec)
+                sub(/\][[:blank:]]*$/, "", sec)
+                gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", sec)
+                in_target = (sec == target_sec)
+                if (in_target) found = 1
+                printf "%s", blanks
+                blanks = ""
+                print
+                next
+            }
+            printf "%s", blanks
+            blanks = ""
+            if (in_target && $0 !~ /^[[:blank:]]*[#;]/ && index($0, "=")) {
+                k = $0
+                sub(/=.*/, "", k)
+                gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", k)
+                if (k in want) {
+                    suffix = match($0, /[[:blank:]]+[#;].*$/) ? substr($0, RSTART) : ""
+                    print k " = " want[k] suffix
+                    written[k] = 1
+                    next
+                }
+            }
+            print
+        }
+        END {
+            flush_missing()
+            printf "%s", blanks
+            if (!found) {
+                if (NR && !length(blanks)) print ""
+                print "[" target_sec "]"
+                for (i = 1; i <= 4; i++) {
+                    k = keys[i]
+                    if (k in want) print k " = " want[k]
+                }
+            }
+        }' < "$src_file"
+}
+
+remove_output_section() {
+    src_file=$1
+    awk -v target_sec="output:$output_name" '
+        {
+            if ($0 ~ /^[[:blank:]]*\[[^]]+\][[:blank:]]*(#.*)?$/) {
+                sec = $0
+                sub(/#.*$/, "", sec)
+                sub(/^[[:blank:]]*\[/, "", sec)
+                sub(/\][[:blank:]]*$/, "", sec)
+                gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", sec)
+                skip = (sec == target_sec)
+                if (skip) next
+            }
+            if (!skip) print
+        }' < "$src_file"
+}
+
+case "$command" in
+list|status)
+    [ -z "$output_name" ] || fail "$command takes no output argument"
+    if [ -n "$mode_arg" ] || [ -n "$scale_arg" ] || [ -n "$pos_arg" ] || [ -n "$transform_arg" ]; then
+        fail "$command does not accept output settings (use 'ame-display set <OUTPUT> ...')"
+    fi
+    if command -v "$wlr_randr_bin" >/dev/null 2>&1; then
+        printf 'Live Wayland outputs (%s):\n' "$wlr_randr_bin"
+        if ! "$wlr_randr_bin" 2>/dev/null; then
+            printf '  (no active Wayland display session)\n'
+        fi
+    else
+        printf 'Live Wayland outputs: (wlr-randr not installed)\n'
+    fi
+    wf_read=$(active_wayfire_read_path)
+    printf 'Configured Wayfire outputs (%s):\n' "${wf_read:-none}"
+    configured=
+    [ -z "$wf_read" ] || configured=$(list_configured_outputs "$wf_read")
+    if [ -n "$configured" ]; then
+        printf '%s\n' "$configured" | sed 's/^/  /'
+    else
+        printf '  (auto-detect all outputs)\n'
+    fi
+    ;;
+
+set)
+    [ -n "$output_name" ] || fail 'set requires an OUTPUT name (e.g. DP-1, HDMI-A-1, eDP-1)'
+    validate_output_name "$output_name" || fail "invalid output name: $output_name"
+    if [ -z "$mode_arg" ] && [ -z "$scale_arg" ] && [ -z "$pos_arg" ] && [ -z "$transform_arg" ]; then
+        fail 'set requires at least one of --mode, --scale, --position, or --transform'
+    fi
+    [ -z "$mode_arg" ] || validate_mode "$mode_arg" || fail "invalid --mode (expected WxH[@Hz] or auto): $mode_arg"
+    [ -z "$scale_arg" ] || validate_scale "$scale_arg" || fail "invalid --scale (expected 0.5..=3.0): $scale_arg"
+    [ -z "$pos_arg" ] || validate_position "$pos_arg" || fail "invalid --position (expected X,Y): $pos_arg"
+    [ -z "$transform_arg" ] || validate_transform "$transform_arg" || fail "invalid --transform (expected normal, 90, 180, or 270): $transform_arg"
+
+    resolve_write_target
+    if [ "$dry_run" = yes ]; then
+        printf 'ame-display: would update [output:%s] in %s\n' "$output_name" "$target"
+        [ -z "$mode_arg" ] || printf '  mode = %s\n' "$mode_arg"
+        [ -z "$scale_arg" ] || printf '  scale = %s\n' "$scale_arg"
+        [ -z "$pos_arg" ] || printf '  position = %s\n' "$pos_arg"
+        [ -z "$transform_arg" ] || printf '  transform = %s\n' "$transform_arg"
+        if [ "$apply_live" = yes ]; then
+            printf 'ame-display: would apply live via %s --output %s\n' "$wlr_randr_bin" "$output_name"
+        fi
+        exit 0
+    fi
+
+    mkdir -p "$(dirname "$target")"
+    if [ -n "$base_src" ] && [ -f "$base_src" ]; then
+        write_file "$target" update_output_section "$base_src"
+    else
+        empty_src=$(mktemp "${target%/*}/.ame-display-empty.XXXXXX")
+        : > "$empty_src"
+        write_file "$target" update_output_section "$empty_src"
+        rm -f "$empty_src"
+    fi
+    printf 'ame-display: updated [output:%s] in %s\n' "$output_name" "$target"
+
+    if [ "$apply_live" = yes ]; then
+        command -v "$wlr_randr_bin" >/dev/null 2>&1 ||
+            fail "wlr-randr not found ($wlr_randr_bin); config saved, live apply skipped"
+        set -- "$wlr_randr_bin" --output "$output_name"
+        if [ -n "$mode_arg" ] && [ "$mode_arg" != auto ]; then
+            set -- "$@" --mode "$mode_arg"
+        fi
+        [ -z "$scale_arg" ] || set -- "$@" --scale "$scale_arg"
+        [ -z "$pos_arg" ] || set -- "$@" --pos "$pos_arg"
+        [ -z "$transform_arg" ] || set -- "$@" --transform "$transform_arg"
+        "$@"
+        printf 'ame-display: applied live via %s\n' "$wlr_randr_bin"
+    fi
+    ;;
+
+reset)
+    [ -n "$output_name" ] || fail 'reset requires an OUTPUT name'
+    validate_output_name "$output_name" || fail "invalid output name: $output_name"
+    resolve_write_target
+    if [ "$dry_run" = yes ]; then
+        printf 'ame-display: would remove [output:%s] from %s\n' "$output_name" "$target"
+        exit 0
+    fi
+    if [ -f "$target" ]; then
+        write_file "$target" remove_output_section "$target"
+        printf 'ame-display: removed [output:%s] from %s\n' "$output_name" "$target"
+    else
+        printf 'ame-display: no user Wayfire config to reset (%s)\n' "$target"
+    fi
+    ;;
+
+*)
+    fail "unknown command: $command (see --help)"
+    ;;
+esac
