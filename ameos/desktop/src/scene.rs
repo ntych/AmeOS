@@ -2,7 +2,7 @@
 use crate::{
     lock::{IdleState, LockScreen},
     notifications::{close_button_rect, toast_rect, NotificationCenter, Urgency},
-    status::SystemStatus,
+    status::{StatusPoller, SystemStatus},
 };
 use ame_gfx::{Canvas, Color, Rect};
 use fontdue::{Font, FontSettings};
@@ -79,6 +79,7 @@ pub enum Action {
     PowerMenu,
     SessionLogout,
     SystemPower(PowerAction),
+    PopupSurface,
     DismissNotification(u64),
     UnlockButton,
 }
@@ -199,7 +200,9 @@ impl Layout {
         }
 
         // Power & session dropdown sits above notifications and desktop chrome.
-        if scene.power_menu {
+        // Consume every hit inside its bounding rectangle so clicks on the
+        // header, padding, or row gaps never dismiss a toast underneath.
+        if scene.power_menu && self.rect(self.power_menu()).contains(px, py) {
             for (idx, action) in [
                 (0, Action::Lock),
                 (1, Action::SessionLogout),
@@ -211,6 +214,7 @@ impl Layout {
                     return Some(action);
                 }
             }
+            return Some(Action::PopupSurface);
         }
 
         // Notification toasts sit above desktop chrome (clicking close or card dismisses).
@@ -230,7 +234,8 @@ impl Layout {
         if self.rect(self.dnd_button()).contains(px, py) {
             return Some(Action::ToggleDnd);
         }
-        if scene.status.audio.is_some() && self.rect(self.status_button()).contains(px, py) {
+        if scene.status.current.audio.is_some() && self.rect(self.status_button()).contains(px, py)
+        {
             return Some(Action::ToggleMute);
         }
         for (index, theme) in Theme::ALL.into_iter().enumerate() {
@@ -238,7 +243,7 @@ impl Layout {
                 return Some(Action::Theme(theme));
             }
         }
-        if scene.launcher {
+        if scene.launcher && self.rect(self.launcher()).contains(px, py) {
             if self.rect(self.launcher_item(0)).contains(px, py) {
                 return Some(Action::Terminal);
             }
@@ -248,6 +253,7 @@ impl Layout {
             if self.rect(self.launcher_item(2)).contains(px, py) {
                 return Some(Action::Lock);
             }
+            return Some(Action::PopupSurface);
         }
         if self.rect(self.dock_button(0)).contains(px, py) {
             Some(Action::Launcher)
@@ -266,7 +272,7 @@ pub struct Scene {
     pub pending_power: Option<PowerAction>,
     pub notifications: NotificationCenter,
     pub lock: LockScreen,
-    pub status: SystemStatus,
+    pub status: StatusPoller,
     spool_path: Option<PathBuf>,
     spool_dir: Option<PathBuf>,
     last_spool_poll: Instant,
@@ -289,7 +295,9 @@ impl Scene {
             pending_power: None,
             notifications: NotificationCenter::new(),
             lock,
-            status: SystemStatus::probe(now),
+            // Start empty and let background StatusPoller fill readings without
+            // blocking startup or the window event loop.
+            status: StatusPoller::new(SystemStatus::empty()),
             spool_path: NotificationCenter::default_spool_path(),
             spool_dir: NotificationCenter::default_spool_dir(),
             last_spool_poll: now,
@@ -311,7 +319,7 @@ impl Scene {
             pending_power: None,
             notifications: NotificationCenter::new(),
             lock,
-            status: SystemStatus::empty(),
+            status: StatusPoller::new(SystemStatus::empty()),
             spool_path: None,
             spool_dir: None,
             last_spool_poll: now,
@@ -389,7 +397,7 @@ impl Scene {
             changed = true;
         }
 
-        if !self.lock.is_locked() && self.status.refresh_if_due(now, STATUS_POLL_INTERVAL) {
+        if !self.lock.is_locked() && self.status.tick(now, STATUS_POLL_INTERVAL) {
             changed = true;
         }
 
@@ -426,7 +434,7 @@ impl Scene {
         consider(self.notifications.next_expiry());
         consider(self.lock.next_deadline(self.theme, now));
         if !self.lock.is_locked() {
-            consider(self.status.next_refresh(STATUS_POLL_INTERVAL));
+            consider(self.status.next_deadline(now, STATUS_POLL_INTERVAL));
             let secs_now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -529,7 +537,7 @@ impl Scene {
         );
 
         // Top bar right: system status pill (network / volume / battery)
-        if let Some(status_label) = self.status.compact_label() {
+        if let Some(status_label) = self.status.current.compact_label() {
             let status_rect = layout.status_button();
             if hover == Some(Action::ToggleMute) {
                 frame.rounded(status_rect, 8, Color { a: 32, ..accent });
@@ -1249,7 +1257,9 @@ mod tests {
             None
         );
 
-        // Unlocked with power menu open -> clicking logout item yields SessionLogout
+        // Unlocked with power menu open -> clicking logout item yields SessionLogout,
+        // and clicking the power menu header/padding consumes the click instead of
+        // dismissing a notification toast underneath.
         assert_eq!(scene.lock.submit(now), crate::lock::UnlockResult::Unlocked);
         assert_eq!(
             layout.hit(
@@ -1259,6 +1269,16 @@ mod tests {
                 now
             ),
             Some(Action::SessionLogout)
+        );
+        let menu_rect = layout.power_menu();
+        assert_eq!(
+            layout.hit(
+                f64::from(menu_rect.x + 12),
+                f64::from(menu_rect.y + 12),
+                &scene,
+                now
+            ),
+            Some(Action::PopupSurface)
         );
     }
 

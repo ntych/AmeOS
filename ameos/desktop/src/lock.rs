@@ -131,28 +131,34 @@ pub struct LockScreen {
     last_observed_idle: IdleState,
     policy: IdlePolicy,
     passcode_hash: Option<SaltedHash>,
+    env_passcode: bool,
+    hash_path: Option<PathBuf>,
     input: String,
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     failed_attempts: u32,
     backoff_until: Option<Instant>,
     status_message: Option<String>,
     user_label: String,
-    tz_offset_secs: i64,
+    explicit_tz_offset_secs: Option<i64>,
 }
 
 impl LockScreen {
     pub fn new(now: Instant) -> Result<Self, String> {
-        let passcode_hash = load_passcode_hash()?;
+        let (passcode_hash, env_passcode, hash_path) = load_passcode_hash_with_source()?;
         let policy = IdlePolicy::from_env();
         let user_label = detect_user_label();
-        let tz_offset_secs = detect_tz_offset_secs();
-        Ok(Self::with_config(
+        let explicit_tz_offset_secs = detect_explicit_tz_offset_secs();
+        let mut screen = Self::with_config(
             now,
             policy,
             passcode_hash,
             user_label,
-            tz_offset_secs,
-        ))
+            explicit_tz_offset_secs.unwrap_or(0),
+        );
+        screen.env_passcode = env_passcode;
+        screen.hash_path = hash_path;
+        screen.explicit_tz_offset_secs = explicit_tz_offset_secs;
+        Ok(screen)
     }
 
     pub fn with_config(
@@ -169,12 +175,14 @@ impl LockScreen {
             last_observed_idle: IdleState::Active,
             policy,
             passcode_hash,
+            env_passcode: true,
+            hash_path: None,
             input: String::new(),
             failed_attempts: 0,
             backoff_until: None,
             status_message: None,
             user_label,
-            tz_offset_secs,
+            explicit_tz_offset_secs: Some(tz_offset_secs),
         }
     }
 
@@ -198,13 +206,48 @@ impl LockScreen {
         self.status_message.as_deref()
     }
 
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    pub fn set_status_message(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+    }
+
+    /// Reload the persisted `lock.hash` before locking so changes made via
+    /// `amede --set-passcode` / `--clear-passcode` during a running session
+    /// take effect on the next lock. Fails closed if the file is unreadable or
+    /// malformed (preserving any previous passcode rather than downgrading).
+    fn reload_passcode_from_disk(&mut self) {
+        if self.env_passcode {
+            return;
+        }
+        let Some(path) = self.hash_path.as_deref() else {
+            return;
+        };
+        match load_passcode_hash_from(path) {
+            Ok(updated) => {
+                self.passcode_hash = updated;
+            }
+            Err(err) => {
+                eprintln!("AmeDE: {err}");
+                if self.passcode_hash.is_none() {
+                    // Fail closed: prevent silent Enter-to-unlock when lock.hash is broken.
+                    self.passcode_hash = Some(SaltedHash {
+                        salt: generate_ephemeral_salt(),
+                        digest: sha256(&generate_ephemeral_salt()),
+                    });
+                }
+                self.status_message = Some("Ошибка чтения lock.hash".to_owned());
+            }
+        }
+    }
+
     pub fn lock(&mut self, now: Instant) {
+        self.status_message = None;
+        self.reload_passcode_from_disk();
         self.locked = true;
         self.locked_at = Some(now);
         self.last_activity = now;
         self.last_observed_idle = IdleState::Locked;
         self.clear_input();
-        self.status_message = None;
     }
 
     /// Engage auto-lock immediately if the inactivity deadline has already
@@ -415,13 +458,17 @@ impl LockScreen {
         pixel_shift_offset(now.saturating_duration_since(locked_at))
     }
 
-    /// Current `(HH:MM, YYYY-MM-DD)` formatted with the configured TZ offset.
+    /// Current `(HH:MM, YYYY-MM-DD)` formatted using the explicit TZ offset
+    /// when configured or live system local timezone (including DST via TZif).
     pub fn format_now(&self) -> (String, String) {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        format_clock(secs, self.tz_offset_secs)
+        let offset = self
+            .explicit_tz_offset_secs
+            .unwrap_or_else(|| resolve_system_tz_offset_secs(secs));
+        format_clock(secs, offset)
     }
 }
 
@@ -521,24 +568,37 @@ pub fn save_passcode_hash_to(path: &Path, hash: &SaltedHash) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("lock.hash"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("lock.hash");
+    // Exclusively create an unpredictable sibling file so we never follow a
+    // pre-existing symlink or inherit broader permissions.
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..8 {
+        let nonce = encode_hex(&generate_ephemeral_salt()[..8]);
+        let tmp_path = path.with_file_name(format!(".{base_name}.tmp.{nonce}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    let write_res = opts
-        .open(&tmp_path)
-        .and_then(|mut file| writeln!(file, "{}", hash.format()));
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "could not allocate temp file")
+    })?;
+    let write_res = writeln!(file, "{}", hash.format()).and_then(|()| file.sync_all());
+    drop(file);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -596,7 +656,7 @@ fn generate_ephemeral_salt() -> [u8; 16] {
     salt
 }
 
-fn load_passcode_hash() -> Result<Option<SaltedHash>, String> {
+fn load_passcode_hash_with_source() -> Result<(Option<SaltedHash>, bool, Option<PathBuf>), String> {
     if let Some(raw) = std::env::var_os("AMEDE_LOCK_PASSCODE") {
         let pass = raw
             .into_string()
@@ -605,13 +665,14 @@ fn load_passcode_hash() -> Result<Option<SaltedHash>, String> {
             validate_passcode(&pass)
                 .map_err(|reason| format!("invalid AMEDE_LOCK_PASSCODE: {reason}"))?;
             let salt = generate_ephemeral_salt();
-            return Ok(Some(SaltedHash::from_passcode(&pass, salt)));
+            return Ok((Some(SaltedHash::from_passcode(&pass, salt)), true, None));
         }
     }
     let Some(path) = default_hash_path() else {
-        return Ok(None);
+        return Ok((None, false, None));
     };
-    load_passcode_hash_from(&path)
+    let hash = load_passcode_hash_from(&path)?;
+    Ok((hash, false, Some(path)))
 }
 
 fn parse_env_secs(var: &str) -> Option<u64> {
@@ -626,20 +687,123 @@ fn detect_user_label() -> String {
         .unwrap_or_else(|| "AmeOS".to_owned())
 }
 
-fn detect_tz_offset_secs() -> i64 {
+fn detect_explicit_tz_offset_secs() -> Option<i64> {
     if let Ok(mins) = std::env::var("AMEDE_TZ_OFFSET_MINS") {
         if let Ok(m) = mins.trim().parse::<i64>() {
-            return m.clamp(-12 * 60, 14 * 60) * 60;
+            return Some(m.clamp(-12 * 60, 14 * 60) * 60);
         }
     }
-    // Default to UTC+3 (MSK) if TZ explicitly mentions Moscow, else UTC.
-    if std::env::var("TZ")
-        .map(|tz| tz.contains("Moscow") || tz.contains("MSK"))
-        .unwrap_or(false)
-    {
-        return 3 * 3600;
+    None
+}
+
+/// Resolve the live local UTC offset in seconds from system TZif files
+/// (`$TZ` zoneinfo or `/etc/localtime` on Unix), honoring DST transitions.
+fn resolve_system_tz_offset_secs(utc_secs: u64) -> i64 {
+    if let Ok(tz) = std::env::var("TZ") {
+        let trimmed = tz.trim().trim_start_matches(':');
+        if !trimmed.is_empty() {
+            let candidate = if trimmed.starts_with('/') {
+                PathBuf::from(trimmed)
+            } else {
+                PathBuf::from("/usr/share/zoneinfo").join(trimmed)
+            };
+            if let Ok(bytes) = fs::read(&candidate) {
+                if let Some(off) = parse_tzif_offset_secs(&bytes, utc_secs as i64) {
+                    return off;
+                }
+            }
+            if trimmed.contains("Moscow") || trimmed.contains("MSK") {
+                return 3 * 3600;
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(bytes) = fs::read("/etc/localtime") {
+        if let Some(off) = parse_tzif_offset_secs(&bytes, utc_secs as i64) {
+            return off;
+        }
     }
     0
+}
+
+/// Pure-Rust RFC 8536 TZif v1/v2/v3 UTC offset lookup for `utc_secs`.
+pub fn parse_tzif_offset_secs(data: &[u8], utc_secs: i64) -> Option<i64> {
+    if data.len() < 44 || &data[0..4] != b"TZif" {
+        return None;
+    }
+    let read_be_u32 = |buf: &[u8], off: usize| -> Option<usize> {
+        let slice: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+        usize::try_from(u32::from_be_bytes(slice)).ok()
+    };
+
+    let version = data[4];
+    let (block_off, is_64bit) = if matches!(version, b'2' | b'3') {
+        let isutcnt = read_be_u32(data, 20)?;
+        let isstdcnt = read_be_u32(data, 24)?;
+        let leapcnt = read_be_u32(data, 28)?;
+        let timecnt = read_be_u32(data, 32)?;
+        let typecnt = read_be_u32(data, 36)?;
+        let charcnt = read_be_u32(data, 40)?;
+        let v1_body = timecnt
+            .checked_mul(5)?
+            .checked_add(typecnt.checked_mul(6)?)?
+            .checked_add(charcnt)?
+            .checked_add(leapcnt.checked_mul(8)?)?
+            .checked_add(isstdcnt)?
+            .checked_add(isutcnt)?;
+        let v2_off = 44usize.checked_add(v1_body)?;
+        if data.get(v2_off..v2_off + 4) == Some(b"TZif") {
+            (v2_off, true)
+        } else {
+            (0, false)
+        }
+    } else {
+        (0, false)
+    };
+
+    let hdr = data.get(block_off..block_off + 44)?;
+    let timecnt = read_be_u32(hdr, 32)?;
+    let typecnt = read_be_u32(hdr, 36)?;
+    if typecnt == 0 {
+        return None;
+    }
+    let time_size = if is_64bit { 8 } else { 4 };
+    let times_start = block_off.checked_add(44)?;
+    let types_start = times_start.checked_add(timecnt.checked_mul(time_size)?)?;
+    let ttinfo_start = types_start.checked_add(timecnt)?;
+    let ttinfo_end = ttinfo_start.checked_add(typecnt.checked_mul(6)?)?;
+    if ttinfo_end > data.len() {
+        return None;
+    }
+
+    let mut chosen_type = 0usize;
+    if timecnt > 0 {
+        let mut lo = 0usize;
+        let mut hi = timecnt;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let pos = times_start + mid * time_size;
+            let ts = if is_64bit {
+                i64::from_be_bytes(data[pos..pos + 8].try_into().ok()?)
+            } else {
+                i64::from(i32::from_be_bytes(data[pos..pos + 4].try_into().ok()?))
+            };
+            if ts <= utc_secs {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 0 {
+            chosen_type = usize::from(data[types_start + (lo - 1)]);
+        }
+    }
+    if chosen_type >= typecnt {
+        return None;
+    }
+    let off_pos = ttinfo_start + chosen_type * 6;
+    let utoff = i32::from_be_bytes(data[off_pos..off_pos + 4].try_into().ok()?);
+    Some(i64::from(utoff))
 }
 
 // ── Pure-Rust FIPS 180-4 SHA-256 & constant-time compare ─────────────────────
@@ -1013,5 +1177,84 @@ mod tests {
             format_clock(utc, 3 * 3600),
             ("15:34".to_owned(), "2026-11-15".to_owned())
         );
+    }
+
+    #[test]
+    fn tzif_v2_parses_dst_transitions_and_rejects_corrupt_data() {
+        // Minimal valid TZif v2 file: empty v1 body + v2 with 2 transitions
+        // (t=1000 -> UTC+1, t=2000 -> UTC+2 DST) and 2 ttinfo records.
+        let mut buf = Vec::new();
+        // v1 header (44 bytes): version='2', all counts=0
+        buf.extend_from_slice(b"TZif2");
+        buf.resize(44, 0);
+        // v2 header (44 bytes): timecnt=2, typecnt=2, charcnt=1
+        buf.extend_from_slice(b"TZif2");
+        buf.extend_from_slice(&[0u8; 15]);
+        buf.extend_from_slice(&0u32.to_be_bytes()); // isutcnt
+        buf.extend_from_slice(&0u32.to_be_bytes()); // isstdcnt
+        buf.extend_from_slice(&0u32.to_be_bytes()); // leapcnt
+        buf.extend_from_slice(&2u32.to_be_bytes()); // timecnt
+        buf.extend_from_slice(&2u32.to_be_bytes()); // typecnt
+        buf.extend_from_slice(&1u32.to_be_bytes()); // charcnt
+                                                    // 2x i64 transitions
+        buf.extend_from_slice(&1000i64.to_be_bytes());
+        buf.extend_from_slice(&2000i64.to_be_bytes());
+        // 2x type indices
+        buf.extend_from_slice(&[0u8, 1u8]);
+        // ttinfo[0]: +3600s, std; ttinfo[1]: +7200s, dst
+        buf.extend_from_slice(&3600i32.to_be_bytes());
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(&7200i32.to_be_bytes());
+        buf.extend_from_slice(&[1, 0]);
+        buf.push(0); // charcnt=1
+
+        assert_eq!(parse_tzif_offset_secs(&buf, 500), Some(3600));
+        assert_eq!(parse_tzif_offset_secs(&buf, 1000), Some(3600));
+        assert_eq!(parse_tzif_offset_secs(&buf, 1999), Some(3600));
+        assert_eq!(parse_tzif_offset_secs(&buf, 2000), Some(7200));
+        assert_eq!(parse_tzif_offset_secs(&buf, 999_999), Some(7200));
+        assert_eq!(parse_tzif_offset_secs(b"not-tzif", 1000), None);
+    }
+
+    #[test]
+    fn lock_reloads_disk_passcode_changes_and_fails_closed_on_corrupt_file() {
+        let base = std::env::temp_dir().join(format!("amede-reload-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let hash_path = base.join("lock.hash");
+
+        let t0 = Instant::now();
+        let mut screen = LockScreen::with_config(t0, IdlePolicy::default(), None, "umi".into(), 0);
+        screen.env_passcode = false;
+        screen.hash_path = Some(hash_path.clone());
+
+        // Initially no hash file -> quick-lock
+        screen.lock(t0);
+        assert!(!screen.requires_passcode());
+        assert_eq!(screen.submit(t0), UnlockResult::Unlocked);
+
+        // User runs `amede --set-passcode` while desktop is running
+        set_passcode_to(&hash_path, "9876").unwrap();
+        screen.lock(t0);
+        assert!(screen.requires_passcode());
+        assert_eq!(screen.submit(t0), UnlockResult::WrongPasscode);
+        for ch in "9876".chars() {
+            assert!(screen.push_char(ch, t0));
+        }
+        assert_eq!(screen.submit(t0), UnlockResult::Unlocked);
+
+        // Corrupting lock.hash while unlocked must NOT silently downgrade to quick-lock
+        fs::write(&hash_path, "corrupt\n").unwrap();
+        screen.lock(t0);
+        assert!(screen.requires_passcode());
+        assert_eq!(screen.submit(t0), UnlockResult::WrongPasscode);
+
+        // Clearing lock.hash restores quick-lock on next lock
+        clear_passcode_at(&hash_path).unwrap();
+        screen.lock(t0);
+        assert!(!screen.requires_passcode());
+        assert_eq!(screen.submit(t0), UnlockResult::Unlocked);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

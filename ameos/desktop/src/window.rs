@@ -3,7 +3,7 @@ use crate::{
     lock::{IdleState, UnlockResult},
     notifications::Urgency,
     scene::{pixel_count, Action, Layout, PowerAction, Scene, Theme},
-    status,
+    status::{self, MixerDevice},
 };
 use std::{error::Error, num::NonZeroU32, process::Command, rc::Rc, time::Instant};
 use winit::{
@@ -22,6 +22,7 @@ pub fn run(scene: Scene) -> Result<(), Box<dyn Error>> {
         view: None,
         pointer: None,
         modifiers: Modifiers::default(),
+        pending_suspend: false,
         should_exit: false,
         error: None,
     };
@@ -37,6 +38,7 @@ struct Desktop {
     view: Option<View>,
     pointer: Option<PhysicalPosition<f64>>,
     modifiers: Modifiers,
+    pending_suspend: bool,
     should_exit: bool,
     error: Option<Box<dyn Error>>,
 }
@@ -137,13 +139,20 @@ impl Desktop {
             }
             Some(Action::ToggleMute) => {
                 self.scene.close_popups();
-                if let Some(audio) = status::toggle_mute() {
+                let device = self
+                    .scene
+                    .status
+                    .current
+                    .audio
+                    .as_ref()
+                    .map_or(MixerDevice::Vol, |a| a.device);
+                if let Some(audio) = status::toggle_mute(device) {
                     let msg = if audio.muted {
                         "Звук отключён".to_owned()
                     } else {
                         format!("Громкость: {}%", audio.percent)
                     };
-                    self.scene.status.audio = Some(audio);
+                    self.scene.status.current.audio = Some(audio);
                     self.scene.notify("Звук", msg, Urgency::Low, now);
                 }
             }
@@ -186,12 +195,14 @@ impl Desktop {
             }
             Some(Action::SessionLogout) => {
                 self.scene.close_popups();
+                terminate_wayfire_session();
                 self.should_exit = true;
                 return;
             }
             Some(Action::SystemPower(power)) => {
                 self.handle_system_power(power, now);
             }
+            Some(Action::PopupSurface) => return,
             Some(Action::DismissNotification(id)) => {
                 self.scene.notifications.dismiss(id);
             }
@@ -212,15 +223,8 @@ impl Desktop {
             PowerAction::Suspend => {
                 self.scene.close_popups();
                 self.scene.lock.lock(now);
-                if let Err(error) = run_system_power(power) {
-                    eprintln!("AmeDE: suspend: {error}");
-                    self.scene.notify(
-                        "Питание",
-                        "Не удалось перевести систему в режим сна",
-                        Urgency::Critical,
-                        now,
-                    );
-                }
+                // Defer acpiconf until RedrawRequested has presented the locked frame.
+                self.pending_suspend = true;
             }
             PowerAction::Reboot | PowerAction::Shutdown => {
                 if self.scene.pending_power != Some(power) {
@@ -242,13 +246,20 @@ impl Desktop {
     }
 
     fn handle_volume_step(&mut self, delta: i8, now: Instant) {
-        if let Some(audio) = status::adjust_volume(delta) {
+        let device = self
+            .scene
+            .status
+            .current
+            .audio
+            .as_ref()
+            .map_or(MixerDevice::Vol, |a| a.device);
+        if let Some(audio) = status::adjust_volume(delta, device) {
             let msg = if audio.muted {
                 format!("Громкость: {}% (без звука)", audio.percent)
             } else {
                 format!("Громкость: {}%", audio.percent)
             };
-            self.scene.status.audio = Some(audio);
+            self.scene.status.current.audio = Some(audio);
             self.scene.notify("Звук", msg, Urgency::Low, now);
             self.request_redraw();
         }
@@ -346,10 +357,31 @@ impl ApplicationHandler for Desktop {
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                let mut presented = false;
                 if let Some(view) = &mut self.view {
-                    if let Err(error) = view.redraw(&mut self.scene, self.pointer) {
-                        self.error = Some(error);
-                        event_loop.exit();
+                    match view.redraw(&mut self.scene, self.pointer) {
+                        Ok(()) => presented = true,
+                        Err(error) => {
+                            self.error = Some(error);
+                            event_loop.exit();
+                        }
+                    }
+                }
+                if presented && self.pending_suspend {
+                    self.pending_suspend = false;
+                    if let Err(error) = run_system_power(PowerAction::Suspend) {
+                        eprintln!("AmeDE: suspend: {error}");
+                        let now = Instant::now();
+                        self.scene
+                            .lock
+                            .set_status_message("Не удалось перевести систему в сон");
+                        self.scene.notify(
+                            "Питание",
+                            "Не удалось перевести систему в режим сна",
+                            Urgency::Critical,
+                            now,
+                        );
+                        self.request_redraw();
                     }
                 }
             }
@@ -471,6 +503,20 @@ impl ApplicationHandler for Desktop {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn terminate_wayfire_session() {
+    #[cfg(unix)]
+    if let Ok(raw) = std::env::var("AMEDE_SESSION_PID") {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid > 1 {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .env_remove("AMEDE_LOCK_PASSCODE")
+                    .status();
+            }
         }
     }
 }

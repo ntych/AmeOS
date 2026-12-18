@@ -43,4 +43,9 @@ if [ ! -f "$config_file" ]; then
 	exit 1
 fi
 
+# Export the session compositor PID so AmeDE's logout action can terminate
+# the Wayfire session cleanly (exec replaces this shell with wayfire).
+AMEDE_SESSION_PID=$$
+export AMEDE_SESSION_PID
+
 exec wayfire -c "$config_file"

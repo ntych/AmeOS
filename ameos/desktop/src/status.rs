@@ -6,10 +6,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixerDevice {
+    Vol,
+    Pcm,
+}
+
+impl MixerDevice {
+    #[cfg(target_os = "freebsd")]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Vol => "vol",
+            Self::Pcm => "pcm",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioInfo {
     pub percent: u8,
     pub muted: bool,
+    pub device: MixerDevice,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +65,7 @@ impl SystemStatus {
             audio: Some(AudioInfo {
                 percent: 75,
                 muted: false,
+                device: MixerDevice::Vol,
             }),
             network: Some(NetworkInfo {
                 connected: true,
@@ -62,6 +80,10 @@ impl SystemStatus {
         }
     }
 
+    #[cfg_attr(
+        not(any(all(target_os = "freebsd", feature = "window"), test)),
+        allow(dead_code)
+    )]
     pub fn probe(now: Instant) -> Self {
         let mut status = Self::empty();
         status.refreshed_at = Some(now);
@@ -75,6 +97,7 @@ impl SystemStatus {
     }
 
     /// Only changes to the readings require a redraw.
+    #[allow(dead_code)]
     pub fn refresh_if_due(&mut self, now: Instant, interval: Duration) -> bool {
         if self
             .refreshed_at
@@ -95,6 +118,7 @@ impl SystemStatus {
     }
 
     #[cfg(any(target_os = "freebsd", test))]
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
     fn apply_probe(&mut self, fresh: Self) -> bool {
         let changed = self.audio != fresh.audio
             || self.network != fresh.network
@@ -103,6 +127,7 @@ impl SystemStatus {
         changed
     }
 
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
     pub fn next_refresh(&self, interval: Duration) -> Option<Instant> {
         self.refreshed_at.and_then(|t| t.checked_add(interval))
     }
@@ -128,6 +153,73 @@ impl SystemStatus {
             parts.push(format!("{}%{suffix}", battery.percent));
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+/// Non-blocking status poller that executes FreeBSD probes on a background
+/// thread with bounded per-command timeouts so the UI event loop never stalls.
+pub struct StatusPoller {
+    pub current: SystemStatus,
+    #[cfg(target_os = "freebsd")]
+    pending: Option<std::sync::mpsc::Receiver<SystemStatus>>,
+}
+
+impl StatusPoller {
+    pub fn new(initial: SystemStatus) -> Self {
+        Self {
+            current: initial,
+            #[cfg(target_os = "freebsd")]
+            pending: None,
+        }
+    }
+
+    /// Check for completed background readings or trigger a new background
+    /// probe when `interval` has elapsed. Never blocks the caller.
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    pub fn tick(&mut self, now: Instant, interval: Duration) -> bool {
+        #[cfg(target_os = "freebsd")]
+        {
+            use std::sync::mpsc::TryRecvError;
+            if let Some(rx) = &self.pending {
+                match rx.try_recv() {
+                    Ok(fresh) => {
+                        self.pending = None;
+                        return self.current.apply_probe(fresh);
+                    }
+                    Err(TryRecvError::Empty) => return false,
+                    Err(TryRecvError::Disconnected) => {
+                        self.pending = None;
+                    }
+                }
+            }
+            let due = self
+                .current
+                .refreshed_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= interval);
+            if due {
+                self.current.refreshed_at = Some(now);
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.pending = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(SystemStatus::probe(Instant::now()));
+                });
+            }
+            false
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            self.current.refresh_if_due(now, interval)
+        }
+    }
+
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    pub fn next_deadline(&self, now: Instant, interval: Duration) -> Option<Instant> {
+        #[cfg(target_os = "freebsd")]
+        if self.pending.is_some() {
+            return now.checked_add(Duration::from_millis(100));
+        }
+        let _ = now;
+        self.current.next_refresh(interval)
     }
 }
 
@@ -171,11 +263,15 @@ pub fn parse_freebsd_mixer(output: &str) -> Option<AudioInfo> {
             }
         }
     }
-    let (percent, muted) = match vol {
-        Some(percent) => (percent, vol_muted),
-        None => (pcm?, pcm_muted),
+    let (percent, muted, device) = match vol {
+        Some(percent) => (percent, vol_muted, MixerDevice::Vol),
+        None => (pcm?, pcm_muted, MixerDevice::Pcm),
     };
-    Some(AudioInfo { percent, muted })
+    Some(AudioInfo {
+        percent,
+        muted,
+        device,
+    })
 }
 
 fn usable_address(family: &str, address: &str) -> bool {
@@ -253,41 +349,101 @@ pub fn parse_freebsd_battery(life_out: &str, state_out: &str) -> Option<BatteryI
 }
 
 #[cfg_attr(not(feature = "window"), allow(dead_code))]
-pub fn adjust_volume(delta_percent: i8) -> Option<AudioInfo> {
+pub fn adjust_volume(delta_percent: i8, device: MixerDevice) -> Option<AudioInfo> {
     #[cfg(target_os = "freebsd")]
     {
-        freebsd::set_mixer(&format!("vol.volume={delta_percent:+}%"))
+        let dev = device.as_str();
+        freebsd::set_mixer(&format!("{dev}.volume={delta_percent:+}%"), device)
     }
     #[cfg(not(target_os = "freebsd"))]
     {
-        let _ = delta_percent;
+        let _ = (delta_percent, device);
         None
     }
 }
 
 #[cfg_attr(not(feature = "window"), allow(dead_code))]
-pub fn toggle_mute() -> Option<AudioInfo> {
+pub fn toggle_mute(device: MixerDevice) -> Option<AudioInfo> {
     #[cfg(target_os = "freebsd")]
     {
-        freebsd::set_mixer("vol.mute=^")
+        let dev = device.as_str();
+        freebsd::set_mixer(&format!("{dev}.mute=^"), device)
     }
     #[cfg(not(target_os = "freebsd"))]
     {
+        let _ = device;
         None
     }
 }
 
 #[cfg(target_os = "freebsd")]
+#[cfg_attr(not(feature = "window"), allow(dead_code))]
 mod freebsd {
     use super::*;
-    use std::process::Command;
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+        thread,
+    };
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn run_bounded(program: &str, args: &[&str]) -> Option<(bool, String, String)> {
+        let mut child = Command::new(program)
+            .args(args)
+            .env_remove("AMEDE_LOCK_PASSCODE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+
+        // Drain stdout/stderr concurrently so large outputs never deadlock wait.
+        let mut stdout_pipe = child.stdout.take()?;
+        let mut stderr_pipe = child.stderr.take()?;
+        let out_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut stdout_pipe).take(262_144).read_to_end(&mut buf);
+            buf
+        });
+        let err_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut stderr_pipe).take(65_536).read_to_end(&mut buf);
+            buf
+        });
+
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return None;
+                }
+            }
+        };
+
+        let stdout = String::from_utf8_lossy(&out_handle.join().ok()?).into_owned();
+        let stderr = String::from_utf8_lossy(&err_handle.join().ok()?).into_owned();
+        Some((status.success(), stdout, stderr))
+    }
 
     fn read(program: &str, args: &[&str]) -> Option<String> {
-        let output = Command::new(program).args(args).output().ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        let (ok, stdout, _) = run_bounded(program, args)?;
+        ok.then_some(stdout)
     }
 
     pub(super) fn audio() -> Option<AudioInfo> {
@@ -306,14 +462,16 @@ mod freebsd {
         parse_freebsd_battery(&life, &state)
     }
 
-    pub(super) fn set_mixer(control: &str) -> Option<AudioInfo> {
-        let output = Command::new("mixer").arg(control).output().ok()?;
-        // Some versions warn about an unsupported modifier but still exit 0.
-        if control == "vol.mute=^"
-            && String::from_utf8_lossy(&output.stderr).contains("^: no such modifier")
-        {
-            read("mixer", &["vol.mute=toggle"])?;
-        } else if !output.status.success() {
+    pub(super) fn set_mixer(control: &str, device: MixerDevice) -> Option<AudioInfo> {
+        let (ok, _, stderr) = run_bounded("mixer", &[control])?;
+        let dev = device.as_str();
+        // FreeBSD mixer(8) can warn on stderr while exiting 0 for unknown devices/modifiers.
+        if control == format!("{dev}.mute=^") && stderr.contains("^: no such modifier") {
+            let (ok2, _, stderr2) = run_bounded("mixer", &[&format!("{dev}.mute=toggle")])?;
+            if !ok2 || stderr2.contains("no such") || stderr2.contains("unknown") {
+                return None;
+            }
+        } else if !ok || stderr.contains("no such") || stderr.contains("unknown") {
             return None;
         }
         audio()
@@ -339,7 +497,11 @@ mod tests {
         ] {
             assert_eq!(
                 parse_freebsd_mixer(output),
-                Some(AudioInfo { percent, muted }),
+                Some(AudioInfo {
+                    percent,
+                    muted,
+                    device: MixerDevice::Vol,
+                }),
                 "{output}"
             );
         }
@@ -354,7 +516,8 @@ mod tests {
                 parse_freebsd_mixer(&output),
                 Some(AudioInfo {
                     percent: 80,
-                    muted: false
+                    muted: false,
+                    device: MixerDevice::Vol,
                 })
             );
         }
@@ -362,14 +525,16 @@ mod tests {
             parse_freebsd_mixer(&format!("vol.mute=0\nvol.volume=bad\n{pcm}")),
             Some(AudioInfo {
                 percent: 40,
-                muted: true
+                muted: true,
+                device: MixerDevice::Pcm,
             })
         );
         assert_eq!(
             parse_freebsd_mixer("vol.mute=1\npcm.volume=0.60"),
             Some(AudioInfo {
                 percent: 60,
-                muted: false
+                muted: false,
+                device: MixerDevice::Pcm,
             })
         );
     }
@@ -387,7 +552,8 @@ mod tests {
                 parse_freebsd_mixer(output),
                 Some(AudioInfo {
                     percent,
-                    muted: false
+                    muted: false,
+                    device: MixerDevice::Vol,
                 }),
                 "{output}"
             );
@@ -608,8 +774,9 @@ mod tests {
         let interval = Duration::from_secs(1);
         assert!(!status.refresh_if_due(now + interval, interval));
         assert_eq!(status, SystemStatus::sample(now + interval));
-        assert_eq!(adjust_volume(5), None);
-        assert_eq!(adjust_volume(-5), None);
-        assert_eq!(toggle_mute(), None);
+        assert_eq!(adjust_volume(5, MixerDevice::Vol), None);
+        assert_eq!(adjust_volume(-5, MixerDevice::Pcm), None);
+        assert_eq!(toggle_mute(MixerDevice::Vol), None);
+        assert_eq!(toggle_mute(MixerDevice::Pcm), None);
     }
 }
