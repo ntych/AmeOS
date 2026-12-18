@@ -2,6 +2,7 @@
 pub use crate::theme::Theme;
 use crate::theme::ThemePalette;
 use crate::{
+    apps::{self, DesktopApp},
     config,
     lock::{IdleState, LockScreen},
     notifications::{close_button_rect, toast_rect, NotificationCenter, Urgency},
@@ -38,6 +39,7 @@ pub enum Action {
     Theme(Theme),
     Launcher,
     Terminal,
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
     TestNotification,
     ToggleDnd,
     Lock,
@@ -45,6 +47,9 @@ pub enum Action {
     VolumeDown,
     VolumeUp,
     ToggleMute,
+    BrightnessDown,
+    BrightnessUp,
+    LaunchApp(usize),
     PowerMenu,
     SessionLogout,
     SystemPower(PowerAction),
@@ -119,7 +124,7 @@ impl Layout {
     }
 
     fn control_center(self) -> Rect {
-        Rect::new(self.width - 434, 74, 340, 290)
+        Rect::new(self.width - 434, 74, 340, 368)
     }
 
     fn cc_audio_card(self) -> Rect {
@@ -142,19 +147,34 @@ impl Layout {
         Rect::new(c.x + 216, c.y + 44, 88, 24)
     }
 
+    fn cc_brightness_card(self) -> Rect {
+        let r = self.control_center();
+        Rect::new(r.x + 12, r.y + 124, r.width - 24, 74)
+    }
+
+    fn cc_bright_down(self) -> Rect {
+        let c = self.cc_brightness_card();
+        Rect::new(c.x + 12, c.y + 42, 142, 24)
+    }
+
+    fn cc_bright_up(self) -> Rect {
+        let c = self.cc_brightness_card();
+        Rect::new(c.x + 162, c.y + 42, 142, 24)
+    }
+
     fn cc_system_card(self) -> Rect {
         let r = self.control_center();
-        Rect::new(r.x + 12, r.y + 126, r.width - 24, 102)
+        Rect::new(r.x + 12, r.y + 206, r.width - 24, 102)
     }
 
     fn cc_dnd_button(self) -> Rect {
         let r = self.control_center();
-        Rect::new(r.x + 12, r.y + 240, 152, 36)
+        Rect::new(r.x + 12, r.y + 318, 152, 36)
     }
 
     fn cc_terminal_button(self) -> Rect {
         let r = self.control_center();
-        Rect::new(r.x + 176, r.y + 240, 152, 36)
+        Rect::new(r.x + 176, r.y + 318, 152, 36)
     }
 
     fn dock_button(self, index: i32) -> Rect {
@@ -166,13 +186,25 @@ impl Layout {
         )
     }
 
-    fn launcher(self) -> Rect {
-        Rect::new(self.width / 2 - 166, self.height - 305, 332, 200)
+    fn launcher(self, app_count: usize) -> Rect {
+        let extra = if app_count > 0 {
+            28 + app_count as i32 * 40
+        } else {
+            0
+        };
+        let height = 200 + extra;
+        let y = (self.height - 105 - height).max(74);
+        Rect::new(self.width / 2 - 166, y, 332, height as u32)
     }
 
-    fn launcher_item(self, index: i32) -> Rect {
-        let r = self.launcher();
+    fn launcher_item(self, app_count: usize, index: i32) -> Rect {
+        let r = self.launcher(app_count);
         Rect::new(r.x + 12, r.y + 42 + index * 50, r.width - 24, 44)
+    }
+
+    fn launcher_app_item(self, app_count: usize, index: usize) -> Rect {
+        let r = self.launcher(app_count);
+        Rect::new(r.x + 12, r.y + 216 + index as i32 * 40, r.width - 24, 34)
     }
 
     fn lock_card(self, shift: (i32, i32)) -> Rect {
@@ -214,6 +246,8 @@ impl Layout {
                 (self.cc_vol_down(), Action::VolumeDown),
                 (self.cc_vol_mute(), Action::ToggleMute),
                 (self.cc_vol_up(), Action::VolumeUp),
+                (self.cc_bright_down(), Action::BrightnessDown),
+                (self.cc_bright_up(), Action::BrightnessUp),
                 (self.cc_dnd_button(), Action::ToggleDnd),
                 (self.cc_terminal_button(), Action::Terminal),
             ] {
@@ -267,15 +301,24 @@ impl Layout {
                 return Some(Action::Theme(theme));
             }
         }
-        if scene.launcher && self.rect(self.launcher()).contains(px, py) {
-            if self.rect(self.launcher_item(0)).contains(px, py) {
+        let app_count = scene.apps.len();
+        if scene.launcher && self.rect(self.launcher(app_count)).contains(px, py) {
+            if self.rect(self.launcher_item(app_count, 0)).contains(px, py) {
                 return Some(Action::Terminal);
             }
-            if self.rect(self.launcher_item(1)).contains(px, py) {
-                return Some(Action::TestNotification);
+            if self.rect(self.launcher_item(app_count, 1)).contains(px, py) {
+                return Some(Action::ControlCenter);
             }
-            if self.rect(self.launcher_item(2)).contains(px, py) {
+            if self.rect(self.launcher_item(app_count, 2)).contains(px, py) {
                 return Some(Action::Lock);
+            }
+            for idx in 0..app_count {
+                if self
+                    .rect(self.launcher_app_item(app_count, idx))
+                    .contains(px, py)
+                {
+                    return Some(Action::LaunchApp(idx));
+                }
             }
             return Some(Action::PopupSurface);
         }
@@ -298,6 +341,7 @@ pub struct Scene {
     pub notifications: NotificationCenter,
     pub lock: LockScreen,
     pub status: StatusPoller,
+    pub apps: Vec<DesktopApp>,
     spool_path: Option<PathBuf>,
     spool_dir: Option<PathBuf>,
     theme_file: Option<PathBuf>,
@@ -326,6 +370,7 @@ impl Scene {
             // Start empty and let background StatusPoller fill readings without
             // blocking startup or the window event loop.
             status: StatusPoller::new(SystemStatus::empty()),
+            apps: apps::discover_apps(),
             spool_path: NotificationCenter::default_spool_path(),
             spool_dir: NotificationCenter::default_spool_dir(),
             theme_file: config::theme_file_path(),
@@ -353,6 +398,7 @@ impl Scene {
             notifications: NotificationCenter::new(),
             lock,
             status: StatusPoller::new(SystemStatus::empty()),
+            apps: Vec::new(),
             spool_path: None,
             spool_dir: None,
             theme_file: None,
@@ -716,15 +762,16 @@ impl Scene {
 
         // Application launcher menu
         if self.launcher && !self.lock.is_locked() {
-            let r = layout.launcher();
+            let app_count = self.apps.len();
+            let r = layout.launcher(app_count);
             frame.rounded(r, 16, Color { a: 248, ..panel });
             frame.text(r.x + 19, r.y + 29, 16.0, fg, "Приложения");
             for (idx, action, label, shortcut) in [
                 (0, Action::Terminal, "Открыть терминал", "T"),
-                (1, Action::TestNotification, "Тестовое уведомление", "N"),
+                (1, Action::ControlCenter, "Центр управления", "C"),
                 (2, Action::Lock, "Заблокировать экран", "L"),
             ] {
-                let item = layout.launcher_item(idx);
+                let item = layout.launcher_item(app_count, idx);
                 let highlighted = hover == Some(action) || idx == 0;
                 if highlighted {
                     frame.rounded(
@@ -738,6 +785,31 @@ impl Scene {
                 }
                 frame.text(item.x + 12, item.y + 28, 15.0, fg, label);
                 frame.text(item.x + 280, item.y + 28, 14.0, accent, shortcut);
+            }
+            if app_count > 0 {
+                frame.rect(
+                    Rect::new(r.x + 16, r.y + 193, r.width - 32, 1),
+                    p.surface_elevated,
+                );
+                frame.text(r.x + 19, r.y + 209, 11.5, muted, "Установленные приложения");
+                for (idx, app) in self.apps.iter().enumerate() {
+                    let item = layout.launcher_app_item(app_count, idx);
+                    let action = Action::LaunchApp(idx);
+                    if hover == Some(action) {
+                        frame.rounded(item, 8, Color { a: 52, ..accent });
+                    } else {
+                        frame.rounded(item, 8, p.surface_alt);
+                    }
+                    frame.rounded(Rect::new(item.x + 10, item.y + 13, 8, 8), 4, accent);
+                    frame.text_clipped(
+                        item.x + 26,
+                        item.y + 22,
+                        item.width as i32 - 38,
+                        13.5,
+                        fg,
+                        &app.name,
+                    );
+                }
             }
         }
 
@@ -939,6 +1011,60 @@ impl Scene {
             (layout.cc_vol_down(), Action::VolumeDown, "−5%"),
             (layout.cc_vol_mute(), Action::ToggleMute, mute_lbl),
             (layout.cc_vol_up(), Action::VolumeUp, "+5%"),
+        ] {
+            let is_hover = hover == Some(action);
+            let bg = if is_hover {
+                Color { a: 72, ..p.accent }
+            } else {
+                p.surface_elevated
+            };
+            frame.rounded(btn, 7, bg);
+            frame.text_centered(btn.x + btn.width as i32 / 2, btn.y + 16, 12.0, p.fg, lbl);
+        }
+
+        // Brightness controls card (`backlight(8)` on FreeBSD)
+        let bright_card = layout.cc_brightness_card();
+        frame.rounded(bright_card, 10, p.surface_alt);
+        let (bright_pct, bright_label) = match self.status.current.brightness {
+            Some(pct) => (pct, format!("{pct}%")),
+            None => (0, "Нет датчика".to_owned()),
+        };
+        frame.text(
+            bright_card.x + 12,
+            bright_card.y + 20,
+            13.0,
+            p.fg,
+            "Яркость",
+        );
+        frame.text_clipped(
+            bright_card.x + 180,
+            bright_card.y + 20,
+            124,
+            12.0,
+            if self.status.current.brightness.is_some() {
+                p.accent
+            } else {
+                p.muted
+            },
+            &bright_label,
+        );
+        let b_bar_w = bright_card.width - 24;
+        frame.rounded(
+            Rect::new(bright_card.x + 12, bright_card.y + 29, b_bar_w, 6),
+            3,
+            p.surface_elevated,
+        );
+        let b_fill_w = (u32::from(bright_pct) * b_bar_w) / 100;
+        if b_fill_w > 0 {
+            frame.rounded(
+                Rect::new(bright_card.x + 12, bright_card.y + 29, b_fill_w.max(6), 6),
+                3,
+                p.warn,
+            );
+        }
+        for (btn, action, lbl) in [
+            (layout.cc_bright_down(), Action::BrightnessDown, "−10%"),
+            (layout.cc_bright_up(), Action::BrightnessUp, "+10%"),
         ] {
             let is_hover = hover == Some(action);
             let bg = if is_hover {
@@ -1589,6 +1715,26 @@ mod tests {
                 now
             ),
             Some(Action::VolumeUp)
+        );
+        let bright_up = layout.cc_bright_up();
+        assert_eq!(
+            layout.hit(
+                f64::from(bright_up.x + 10),
+                f64::from(bright_up.y + 10),
+                &scene,
+                now
+            ),
+            Some(Action::BrightnessUp)
+        );
+
+        // Launcher with discovered XDG desktop apps
+        scene.close_popups();
+        scene.apps = DesktopApp::sample_list();
+        scene.launcher = true;
+        let app0 = layout.launcher_app_item(scene.apps.len(), 0);
+        assert_eq!(
+            layout.hit(f64::from(app0.x + 12), f64::from(app0.y + 12), &scene, now),
+            Some(Action::LaunchApp(0))
         );
     }
 

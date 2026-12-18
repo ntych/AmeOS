@@ -60,6 +60,7 @@ impl MemoryInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemStatus {
     pub audio: Option<AudioInfo>,
+    pub brightness: Option<u8>,
     pub network: Option<NetworkInfo>,
     pub battery: Option<BatteryInfo>,
     pub ac_online: Option<bool>,
@@ -73,6 +74,7 @@ impl SystemStatus {
     pub fn empty() -> Self {
         Self {
             audio: None,
+            brightness: None,
             network: None,
             battery: None,
             ac_online: None,
@@ -90,6 +92,7 @@ impl SystemStatus {
                 muted: false,
                 device: MixerDevice::Vol,
             }),
+            brightness: Some(80),
             network: Some(NetworkInfo {
                 connected: true,
                 iface: "wlan0".into(),
@@ -120,6 +123,7 @@ impl SystemStatus {
         #[cfg(target_os = "freebsd")]
         {
             status.audio = freebsd::audio();
+            status.brightness = freebsd::brightness();
             status.network = freebsd::network();
             status.battery = freebsd::battery();
             status.ac_online = freebsd::ac_online();
@@ -155,6 +159,7 @@ impl SystemStatus {
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     fn apply_probe(&mut self, fresh: Self) -> bool {
         let changed = self.audio != fresh.audio
+            || self.brightness != fresh.brightness
             || self.network != fresh.network
             || self.battery != fresh.battery
             || self.ac_online != fresh.ac_online
@@ -477,6 +482,53 @@ pub fn parse_os_pretty_name(content: &str) -> Option<String> {
     None
 }
 
+/// Parses FreeBSD `backlight -q` (`80`) or `backlight` (`brightness: 80`).
+#[cfg_attr(not(any(target_os = "freebsd", test)), allow(dead_code))]
+pub fn parse_freebsd_backlight(output: &str) -> Option<u8> {
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let val_str = line
+            .strip_prefix("brightness:")
+            .map(str::trim)
+            .unwrap_or(line)
+            .trim_end_matches('%')
+            .trim();
+        if let Ok(pct) = val_str.parse::<u8>() {
+            if pct <= 100 {
+                return Some(pct);
+            }
+        }
+    }
+    None
+}
+
+/// Computes the next brightness target, keeping a 5% visibility floor on
+/// decrease so a user never accidentally blanks a laptop screen to 0%.
+#[cfg_attr(not(any(target_os = "freebsd", test)), allow(dead_code))]
+pub fn next_brightness_target(current: u8, delta_percent: i8) -> u8 {
+    if delta_percent >= 0 {
+        current.saturating_add(delta_percent as u8).min(100)
+    } else {
+        current.saturating_sub(delta_percent.unsigned_abs()).max(5)
+    }
+}
+
+#[cfg_attr(not(feature = "window"), allow(dead_code))]
+pub fn adjust_brightness(delta_percent: i8) -> Option<u8> {
+    #[cfg(target_os = "freebsd")]
+    {
+        freebsd::set_brightness(delta_percent)
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = delta_percent;
+        None
+    }
+}
+
 #[cfg_attr(not(feature = "window"), allow(dead_code))]
 pub fn adjust_volume(delta_percent: i8, device: MixerDevice) -> Option<AudioInfo> {
     #[cfg(target_os = "freebsd")]
@@ -579,6 +631,31 @@ mod freebsd {
         read("mixer", &["-o"])
             .and_then(|s| parse_freebsd_mixer(&s))
             .or_else(|| parse_freebsd_mixer(&read("mixer", &["-s", "vol"])?))
+    }
+
+    pub(super) fn brightness() -> Option<u8> {
+        read("backlight", &["-q"])
+            .and_then(|s| parse_freebsd_backlight(&s))
+            .or_else(|| parse_freebsd_backlight(&read("backlight", &[])?))
+    }
+
+    pub(super) fn set_brightness(delta_percent: i8) -> Option<u8> {
+        if let Some(cur) = brightness() {
+            let target = next_brightness_target(cur, delta_percent);
+            let target_str = target.to_string();
+            let (ok, _, _) = run_bounded("backlight", &[&target_str])?;
+            if !ok {
+                return None;
+            }
+            return brightness().or(Some(target));
+        }
+        let op = if delta_percent >= 0 { "incr" } else { "decr" };
+        let step = delta_percent.unsigned_abs().to_string();
+        let (ok, _, _) = run_bounded("backlight", &[op, &step])?;
+        if !ok {
+            return None;
+        }
+        brightness()
     }
 
     pub(super) fn network() -> Option<NetworkInfo> {
@@ -893,6 +970,18 @@ mod tests {
             parse_os_pretty_name(osr).as_deref(),
             Some("AmeOS 0.3-dev (Desktop)")
         );
+
+        assert_eq!(parse_freebsd_backlight("75\n"), Some(75));
+        assert_eq!(
+            parse_freebsd_backlight("brightness: 98\nlevels: 0 50 100\n"),
+            Some(98)
+        );
+        assert_eq!(parse_freebsd_backlight("101\n"), None);
+        assert_eq!(parse_freebsd_backlight("Cannot query"), None);
+        assert_eq!(next_brightness_target(80, 10), 90);
+        assert_eq!(next_brightness_target(95, 10), 100);
+        assert_eq!(next_brightness_target(10, -10), 5);
+        assert_eq!(next_brightness_target(5, -10), 5);
     }
 
     #[test]
@@ -969,6 +1058,8 @@ mod tests {
         assert!(status.apply_probe(fresh.clone()));
         fresh.ac_online = Some(true);
         assert!(status.apply_probe(fresh.clone()));
+        fresh.brightness = Some(45);
+        assert!(status.apply_probe(fresh.clone()));
         assert_eq!(status, fresh);
     }
 
@@ -987,5 +1078,7 @@ mod tests {
         assert_eq!(adjust_volume(-5, MixerDevice::Pcm), None);
         assert_eq!(toggle_mute(MixerDevice::Vol), None);
         assert_eq!(toggle_mute(MixerDevice::Pcm), None);
+        assert_eq!(adjust_brightness(10), None);
+        assert_eq!(adjust_brightness(-10), None);
     }
 }
