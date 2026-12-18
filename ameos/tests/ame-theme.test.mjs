@@ -107,7 +107,7 @@ function checkSynced(dir, t) {
     `[core]\nbackground_color = ${t.background}\n\n[decoration]\n` + decoration(t));
   assert.equal(read(path.join(dir, 'wayfire/wayfire.ini')),
     base.replace('\n\n[input]', `\nbackground_color = ${t.background}\n\n[input]`) +
-    '\n[decoration]\ntitle_height = 0\n' + decoration(t));
+    '\n[decoration]\n' + decoration(t));
   assert.equal(read(system), base);
   assert.deepEqual(fs.readdirSync(path.join(dir, 'foot')).sort(), ['ameos-theme.ini', 'foot.ini']);
   assert.deepEqual(fs.readdirSync(path.join(dir, 'wayfire')).sort(), ['ameos-theme.ini', 'wayfire.ini']);
@@ -212,10 +212,11 @@ try {
     const wayfire = path.join(dir, 'wayfire/wayfire.ini');
     const custom = '# user foot.ini\n[main]\nfont=My Font:size=15\n';
     const before = '# User config\n[core]\nplugins = move resize\n  background_color=old  # keep\n' +
-      'background_color = second\n\n[input]\nkb_layout = us,ru\n\n[output:DP-1]\nmode = auto\n' +
+      'background_color = second\n\n[input] # keyboard\nkb_layout = us,ru\n\n[output:DP-1]\nmode = auto\n' +
       'border_size = 99\n\n[decoration]\ntitle_height = 24\n; active_color = commented\n' +
       'active_color = old\ninactive_color=old\nborder_size = 9\n\n[autostart]\namede = amede\n\n';
     const expected = before.replace('  background_color=old', `background_color = ${sakura.background}`)
+      .replace('background_color = second', `background_color = ${sakura.background}`)
       .replace('active_color = old\ninactive_color=old\nborder_size = 9\n', decoration(sakura));
     write(foot, custom);
     write(wayfire, before);
@@ -250,7 +251,7 @@ try {
   });
 
   if (process.platform !== 'win32' && process.getuid() !== 0) {
-    check('warns and skips a read-only Wayfire config without aborting sync', () => {
+    check('warns and skips read-only or symlinked Wayfire configs and preserves mode', () => {
       const dir = path.join(temp, 'read-only');
       const file = path.join(dir, 'session.ini');
       write(file, base);
@@ -260,31 +261,57 @@ try {
       assert.match(r.stderr, /warning:.*Wayfire/);
       assert.equal(read(file), base);
       assert.equal(read(path.join(dir, 'amede/theme')), 'OLED\n');
+
+      const privDir = path.join(temp, 'private-wf');
+      const privWf = path.join(privDir, 'wayfire/wayfire.ini');
+      write(privWf, base);
+      fs.chmodSync(privWf, 0o600);
+      invoke(['sakura'], { XDG_CONFIG_HOME: posix(privDir) });
+      assert.equal(fs.statSync(privWf).mode & 0o777, 0o600);
+
+      const symDir = path.join(temp, 'symlink-wf');
+      const dotfiles = path.join(temp, 'dotfiles-wayfire.ini');
+      const symWf = path.join(symDir, 'wayfire/wayfire.ini');
+      write(dotfiles, base);
+      fs.mkdirSync(path.dirname(symWf), { recursive: true });
+      fs.symlinkSync(dotfiles, symWf);
+      const rs = run([script, 'oled'], { XDG_CONFIG_HOME: posix(symDir) });
+      assert.equal(rs.status, 0, rs.stderr);
+      assert.match(rs.stderr, /symlinked Wayfire/);
+      assert.equal(fs.lstatSync(symWf).isSymbolicLink(), true);
+      assert.equal(read(dotfiles), base);
     });
   }
 
-  check('accepts display names, literal equals signs, uppercase RGB and non-opaque RGBA', () => {
+  check('accepts display names, literal equals, uppercase RGB, RGBA and rejects unsupported custom IDs', () => {
     const dir = path.join(temp, 'extra');
-    const env = { XDG_CONFIG_HOME: posix(dir), AMEOS_THEMES_DIR: posix(path.join(temp, 'themes')) };
-    const spec = read(path.join(themes, 'sakura.theme')).replace('id=sakura', 'id=rose_2')
-      .replace('name=Sakura', 'name=Rose Garden').replace('DejaVu Sans Mono', 'Test=Mono')
+    const customThemes = path.join(temp, 'themes');
+    const env = { XDG_CONFIG_HOME: posix(dir), AMEOS_THEMES_DIR: posix(customThemes) };
+    const spec = read(path.join(themes, 'sakura.theme'))
+      .replace('name=Sakura', 'name=Sakura Blossom').replace('DejaVu Sans Mono', 'Test=Mono')
       .replace('term_bg=#1d1122', 'term_bg=#A0b1C2').replace('wf_bg_color=#211328ff', 'wf_bg_color=#010280')
       .replace('wf_active_color=#ffb1c8ff', 'wf_active_color=#Ff000080').trimEnd();
-    write(path.join(temp, 'themes/rose_2.theme'), spec);
-    invoke(['set', 'ROSE garden'], env);
-    assert.equal(invoke(['current'], env), 'rose_2 (Rose Garden)\n');
-    assert.match(invoke(['show', 'ROSE_2'], env), /^id=rose_2\n/);
+    write(path.join(customThemes, 'sakura.theme'), spec);
+    write(path.join(customThemes, 'rose_2.theme'), spec.replace('id=sakura', 'id=rose_2')
+      .replace('name=Sakura Blossom', 'name=Rose Garden'));
+
+    // Unsupported custom theme IDs must be rejected before modifying configs.
+    for (const bad of [['set', 'rose_2'], ['set', 'Rose Garden'], ['rose_2']]) {
+      const r = run([script, ...bad], env);
+      assert.notEqual(r.status, 0);
+      assert.equal(fs.existsSync(dir), false);
+    }
+
+    invoke(['set', 'SAKURA blossom'], env);
+    assert.equal(invoke(['current'], env), 'sakura (Sakura Blossom)\n');
+    assert.match(invoke(['show', 'SAKURA'], env), /^id=sakura\n/);
     const foot = read(path.join(dir, 'foot/ameos-theme.ini'));
     assert.match(foot, /\nfont=Test=Mono:size=11\n/);
     assert.match(foot, /\nbackground=a0b1c2\n/);
     const fragment = read(path.join(dir, 'wayfire/ameos-theme.ini'));
     assert.match(fragment, /\nbackground_color = 0.004 0.008 0.502 1.000\n/);
     assert.match(fragment, /\nactive_color = 1.000 0.000 0.000 0.502\n/);
-    for (const id of ['rose', 'rose-red']) {
-      write(path.join(temp, `themes/${id}.theme`), spec.replace('id=rose_2', `id=${id}`)
-        .replace('name=Rose Garden', `name=${id}`));
-    }
-    assert.equal(invoke(['list'], env), '  rose (rose)\n  rose-red (rose-red)\n* rose_2 (Rose Garden)\n');
+    assert.equal(invoke(['list'], env), '* sakura (Sakura Blossom)\n');
   });
 
   check('rejects unknown themes, traversal, missing values and extra arguments', () => {
@@ -311,7 +338,8 @@ try {
       ['id', '../sakura'], ['name', ''], ['name', 'Bad\tName'], ['oled_protection', 'yes'],
       ['bg', '#gg1122'], ['surface_alt', '#1122334'], ['term_regular7', '#12345'],
       ['term_fg', '#123456\n[main]\ninclude=evil'], ['term_alpha', '0.9.4'],
-      ['term_alpha', '.9'], ['font_mono', 'Mono\r[main]'], ['font_mono', 'Mo\0no'],
+      ['term_alpha', '.9'], ['term_alpha', '2.00'], ['term_alpha', '1.01'],
+      ['font_mono', 'Mono\r[main]'], ['font_mono', 'Mo\0no'],
       ['font_size_mono', '-1'], ['wf_border_size', '1.5'], ['wf_active_color', '#1234567z'],
       ['wf_inactive_color', `$(touch "${posix(marker)}")`], ['term_bright7', null],
     ]) {

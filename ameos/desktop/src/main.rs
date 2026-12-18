@@ -69,7 +69,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     if set_passcode && clear_passcode {
         return Err("--set-passcode and --clear-passcode are mutually exclusive".into());
     }
-    if sync_theme && (set_passcode || clear_passcode || preview.is_some()) {
+    if sync_theme
+        && (set_passcode
+            || clear_passcode
+            || preview.is_some()
+            || preview_notify
+            || preview_locked
+            || preview_power)
+    {
         return Err("--sync-theme cannot be combined with passcode or preview flags".into());
     }
     if set_passcode {
@@ -117,8 +124,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     #[cfg(feature = "window")]
     {
-        if !explicit_theme {
-            config::save_and_sync_theme(scene.theme);
+        if !explicit_theme && config::save_and_sync_theme(scene.theme) {
             scene.record_synced_theme(scene.theme);
         }
         window::run(scene)

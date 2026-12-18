@@ -398,6 +398,40 @@ pub fn render_wayfire_theme_fragment(p: &ThemePalette) -> String {
     )
 }
 
+/// Parses a Wayfire section header, ignoring trailing inline `#` comments.
+fn parse_wayfire_section(line: &str) -> Option<String> {
+    let uncommented = line.split('#').next().unwrap_or(line).trim();
+    if uncommented.starts_with('[') && uncommented.ends_with(']') && uncommented.len() >= 2 {
+        let inner = &uncommented[1..uncommented.len() - 1];
+        if !inner.contains(']') {
+            return Some(inner.trim().to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Preserves an inline comment suffix (`[ \t]+[#;].*$`) from an assignment line.
+fn inline_comment_suffix(line: &str) -> &str {
+    let Some(eq) = line.find('=') else {
+        return "";
+    };
+    let rest = &line[eq + 1..];
+    let bytes = rest.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if (b == b'#' || b == b';')
+            && idx > 0
+            && (bytes[idx - 1] == b' ' || bytes[idx - 1] == b'\t')
+        {
+            let mut start = idx - 1;
+            while start > 0 && (bytes[start - 1] == b' ' || bytes[start - 1] == b'\t') {
+                start -= 1;
+            }
+            return &rest[start..];
+        }
+    }
+    ""
+}
+
 /// Surgically updates only AmeOS theme keys (`[core].background_color` and
 /// `[decoration].{active_color,inactive_color,border_size}`) inside an existing
 /// `wayfire.ini`, preserving all user sections, comments, and formatting.
@@ -459,7 +493,7 @@ pub fn update_wayfire_ini(existing: &str, p: &ThemePalette) -> String {
     for raw_line in existing.lines() {
         let line = raw_line.trim_end_matches('\r');
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        if let Some(next_sec) = parse_wayfire_section(line) {
             flush_section(
                 &section,
                 &mut out,
@@ -468,7 +502,7 @@ pub fn update_wayfire_ini(existing: &str, p: &ThemePalette) -> String {
                 &mut wrote_inactive,
                 &mut wrote_border,
             );
-            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            section = next_sec;
             if section == "core" {
                 saw_core = true;
             } else if section == "decoration" {
@@ -481,24 +515,25 @@ pub fn update_wayfire_ini(existing: &str, p: &ThemePalette) -> String {
         if !trimmed.starts_with('#') && !trimmed.starts_with(';') {
             if let Some((k, _)) = line.split_once('=') {
                 let key = k.trim();
-                if section == "core" && key == "background_color" && !wrote_bg {
-                    out.push(bg_line.clone());
+                let suffix = inline_comment_suffix(line);
+                if section == "core" && key == "background_color" {
+                    out.push(format!("{bg_line}{suffix}"));
                     wrote_bg = true;
                     continue;
                 }
                 if section == "decoration" {
-                    if key == "active_color" && !wrote_active {
-                        out.push(active_line.clone());
+                    if key == "active_color" {
+                        out.push(format!("{active_line}{suffix}"));
                         wrote_active = true;
                         continue;
                     }
-                    if key == "inactive_color" && !wrote_inactive {
-                        out.push(inactive_line.clone());
+                    if key == "inactive_color" {
+                        out.push(format!("{inactive_line}{suffix}"));
                         wrote_inactive = true;
                         continue;
                     }
-                    if key == "border_size" && !wrote_border {
-                        out.push(border_line.clone());
+                    if key == "border_size" {
+                        out.push(format!("{border_line}{suffix}"));
                         wrote_border = true;
                         continue;
                     }
@@ -530,7 +565,6 @@ pub fn update_wayfire_ini(existing: &str, p: &ThemePalette) -> String {
             out.push(String::new());
         }
         out.push("[decoration]".to_owned());
-        out.push("title_height = 0".to_owned());
         out.push(active_line);
         out.push(inactive_line);
         out.push(border_line);
@@ -637,12 +671,33 @@ amede = amede
     }
 
     #[test]
-    fn update_wayfire_ini_appends_missing_decoration_section() {
-        let input = "[core]\nplugins = autostart\n";
+    fn update_wayfire_ini_appends_missing_decoration_section_without_title_height() {
+        let input = "[core]\nplugins = autostart\n\n[input] # keyboard\nkb_layout = us\n";
         let updated = update_wayfire_ini(input, Theme::Oled.palette());
-        assert!(updated.contains("background_color = 0.000 0.000 0.000 1.000"));
-        assert!(updated.contains("[decoration]\ntitle_height = 0\n"));
+        assert!(updated.contains("plugins = autostart\nbackground_color = 0.000 0.000 0.000 1.000\n\n[input] # keyboard\n"));
+        assert!(updated.contains("[decoration]\nactive_color = "));
+        assert!(!updated.contains("title_height"));
         assert!(updated.contains("border_size = 1\n"));
+    }
+
+    #[test]
+    fn update_wayfire_ini_updates_duplicate_keys_and_preserves_inline_comments() {
+        let input = "\
+[core]
+  background_color=old  # keep
+background_color = second
+
+[decoration]
+active_color = old1 # c1
+active_color = old2
+";
+        let updated = update_wayfire_ini(input, Theme::Sakura.palette());
+        assert!(updated.contains("background_color = 0.129 0.075 0.157 1.000  # keep\n"));
+        assert!(updated.contains("background_color = 0.129 0.075 0.157 1.000\n"));
+        assert!(!updated.contains("second"));
+        assert!(updated.contains("active_color = 1.000 0.694 0.784 1.000 # c1\n"));
+        assert!(updated.contains("active_color = 1.000 0.694 0.784 1.000\n"));
+        assert!(!updated.contains("old2"));
     }
 
     #[test]

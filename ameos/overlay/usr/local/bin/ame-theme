@@ -79,30 +79,29 @@ saved=$config/amede/theme
 foot=$config/foot
 wayfire=$config/wayfire
 
-# Only return IDs safe to split on whitespace and use as filenames.
+# Only return AmeDE-supported theme IDs present in themes_dir.
 theme_ids() {
-    for file in "$themes_dir"/*.theme; do
-        [ -f "$file" ] || continue
-        base=${file##*/}
-        base=${base%.theme}
-        case "$base" in ''|*[!a-z0-9_-]*) continue ;; esac
-        printf '%s\n' "$base"
+    for candidate in amaterasu oled sakura; do
+        [ -f "$themes_dir/$candidate.theme" ] || continue
+        printf '%s\n' "$candidate"
     done
 }
 
-# Display names are data, never paths.
+is_supported_theme() {
+    case "$1" in
+    amaterasu|sakura|oled) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+# Display names are data, never paths. Only AmeDE-supported themes are accepted.
 resolve_theme() {
     case "$1" in ''|*/*|*\\*|*[[:cntrl:]]*) return 1 ;; esac
     wanted=$(lower "$1")
-    case "$wanted" in
-    *[!a-z0-9_-]*) ;;
-    *)
-        if [ -f "$themes_dir/$wanted.theme" ]; then
-            id=$wanted
-            return 0
-        fi
-        ;;
-    esac
+    if is_supported_theme "$wanted" && [ -f "$themes_dir/$wanted.theme" ]; then
+        id=$wanted
+        return 0
+    fi
     for candidate in $(theme_ids); do
         while IFS= read -r line || [ -n "$line" ]; do
             line=${line#"${line%%[![:blank:]]*}"}
@@ -123,6 +122,7 @@ resolve_theme() {
 newline='
 '
 load_theme() {
+    is_supported_theme "$id" || fail "unsupported theme: $id"
     file=$themes_dir/$id.theme
     [ -f "$file" ] || fail "unknown theme: $id"
     # Some shells silently discard NUL bytes in read.
@@ -167,6 +167,8 @@ load_theme() {
             ;;
         term_alpha)
             case "$value" in *[!0-9.]*|.*|*.|*.*.*) fail "$file: invalid $key" ;; esac
+            awk -v a="$value" 'BEGIN { exit !(a + 0 >= 0 && a + 0 <= 1) }' ||
+                fail "$file: out-of-range $key (expected 0.0..1.0)"
             ;;
         font_size_*|radius_*|spacing_unit|wf_border_size)
             case "$value" in *[!0-9]*) fail "$file: invalid $key" ;; esac
@@ -267,18 +269,26 @@ update_wayfire() {
         # Delay blank lines so missing keys go before the section separator.
         /^[[:space:]]*$/ { blanks = blanks $0 "\n"; next }
         {
-            if (match($0, /^[[:blank:]]*\[[^]]+\]/)) {
+            if ($0 ~ /^[[:blank:]]*\[[^]]+\][[:blank:]]*(#.*)?$/) {
                 finish()
-                section = substr($0, 1, RLENGTH - 1)
+                section = $0
+                sub(/#.*$/, "", section)
                 sub(/^[[:blank:]]*\[/, "", section)
+                sub(/\][[:blank:]]*$/, "", section)
+                gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", section)
+                section = tolower(section)
                 found[section] = 1
             }
             printf "%s", blanks
             blanks = ""
+            if ($0 ~ /^[[:blank:]]*[#;]/) {
+                print
+                next
+            }
             key = $0
             sub(/=.*/, "", key)
             gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", key)
-            if (index($0, "=") && (key in value) && !written[key] &&
+            if (index($0, "=") && (key in value) &&
                 section == (key == "background_color" ? "core" : "decoration")) {
                 suffix = match($0, /[[:blank:]]+[#;].*$/) ? substr($0, RSTART) : ""
                 emit(key, suffix)
@@ -294,7 +304,7 @@ update_wayfire() {
             }
             if (!found["decoration"]) {
                 if (!found["core"] || (NR && !length(blanks))) print ""
-                print "[decoration]\ntitle_height = 0"
+                print "[decoration]"
                 emit("active_color")
                 emit("inactive_color")
                 emit("border_size")
@@ -312,6 +322,9 @@ write_file() {
     shift
     [ ! -d "$dest" ] || fail "expected a file: $dest"
     tmp=$(mktemp "${dest%/*}/.ame-theme.XXXXXX")
+    if [ "$dest" != "$foot/foot.ini" ] && [ -f "$dest" ] && [ ! -L "$dest" ]; then
+        cp -p "$dest" "$tmp" 2>/dev/null || true
+    fi
     "$@" > "$tmp"
     if [ "$dest" = "$foot/foot.ini" ]; then
         # Atomic create-only publication, even if a user file appeared meanwhile.
@@ -325,16 +338,22 @@ write_file() {
 
 sync_wayfire() {
     target=${WAYFIRE_CONFIG_FILE:-}
-    if [ -f "$target" ] && [ "$target" != "$wayfire_default" ] && [ ! "$target" -ef "$wayfire_default" ]; then
+    if [ -n "$target" ] && { [ -L "$target" ] || [ -f "$target" ]; } &&
+        [ "$target" != "$wayfire_default" ] && [ ! "$target" -ef "$wayfire_default" ]; then
         case "$target" in /*) ;; *) target=./$target ;; esac
-    elif [ -f "$wayfire/wayfire.ini" ]; then
+    elif [ -L "$wayfire/wayfire.ini" ] || [ -f "$wayfire/wayfire.ini" ]; then
         target=$wayfire/wayfire.ini
-    elif [ -f "$wayfire/wayfire-amede.ini" ] && [ ! "$wayfire/wayfire-amede.ini" -ef "$wayfire_default" ]; then
+    elif { [ -L "$wayfire/wayfire-amede.ini" ] || [ -f "$wayfire/wayfire-amede.ini" ]; } &&
+        [ ! "$wayfire/wayfire-amede.ini" -ef "$wayfire_default" ]; then
         target=$wayfire/wayfire-amede.ini
     elif [ -f "$wayfire_default" ]; then
         write_file "$wayfire/wayfire.ini" update_wayfire "$wayfire_default"
         return 0
     else
+        return 0
+    fi
+    if [ -L "$target" ]; then
+        printf 'ame-theme: warning: skipping symlinked Wayfire config: %s\n' "$target" >&2
         return 0
     fi
     if [ "$target" -ef "$wayfire_default" ] || [ ! -w "$target" ] || [ ! -w "${target%/*}/" ]; then
