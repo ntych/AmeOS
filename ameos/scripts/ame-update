@@ -1,0 +1,285 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Check and upgrade FreeBSD packages with a pre-update ZFS Boot Environment.
+#
+# Usage:
+#   ame-update [status | check]
+#   ame-update upgrade [--no-be] [--be-name NAME] [--keep-be N] [--yes] [--dry-run]
+#   ame-update rollback [BE_NAME] [--temp] [--dry-run]
+#   ame-update verify-release --pubkey PATH --artifacts-dir DIR
+#   ame-update -h | --help
+#
+# Status and check preview package changes. Upgrade snapshots the current BE
+# when available unless --no-be is given. --keep-be retains the newest N
+# ameos-pre-update- environments. Rollback takes effect on reboot.
+set -eu
+export LC_ALL=C
+
+fail() { printf 'ame-update: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '3,/^set -eu/{ /^set -eu/d; s/^# \{0,1\}//; p; }' "$0"
+}
+
+pkg_bin=${AMEOS_PKG_BIN:-pkg}
+bectl_bin=${AMEOS_BECTL_BIN:-bectl}
+be_bin=${AMEOS_BE_BIN:-ame-be}
+prefix=ameos-pre-update-
+dry_run=no
+be_name=
+
+show_version() {
+    os_release=${AMEOS_OS_RELEASE:-/etc/os-release}
+    version=
+    if [ -f "$os_release" ] && [ -r "$os_release" ]; then
+        # Never source os-release. Preserve embedded '=' and shell syntax as data.
+        version=$(awk '
+            /^(PRETTY_NAME|VERSION_ID)=/ {
+                sub(/\r$/, "")
+                value = substr($0, index($0, "=") + 1)
+                if (value ~ /^".*"$/ || value ~ /^\047.*\047$/)
+                    value = substr(value, 2, length(value) - 2)
+                if (/^PRETTY_NAME=/) pretty = value
+                else id = value
+            }
+            END { print (pretty != "" ? pretty : id) }
+        ' < "$os_release")
+    fi
+    printf 'version=%s\n' "${version:-unknown}"
+}
+
+validate_be_name() {
+    case "$1" in
+    ''|-*|*[!A-Za-z0-9._:+-]*|*..*) fail "invalid boot environment name: $1" ;;
+    esac
+    [ "${#1}" -le 64 ] || fail "invalid boot environment name: $1"
+}
+
+be_available() {
+    command -v "$bectl_bin" >/dev/null 2>&1 && "$bectl_bin" check >/dev/null 2>&1
+}
+
+pkg_ready() {
+    command -v "$pkg_bin" >/dev/null 2>&1 && "$pkg_bin" -N >/dev/null 2>&1
+}
+
+run_be() {
+    command -v "$be_bin" >/dev/null 2>&1 || fail "ame-be not found ($be_bin)"
+    if [ "$dry_run" = yes ]; then
+        set -- "$@" --dry-run
+    fi
+    "$be_bin" "$@"
+}
+
+latest_pre_update_be() {
+    command -v "$bectl_bin" >/dev/null 2>&1 || fail "bectl not found ($bectl_bin)"
+    be_list=$("$bectl_bin" list -H -C creation)
+    chosen=$(printf '%s\n' "$be_list" | awk -F '\t' -v pfx="$prefix" '
+        NF >= 2 {
+            if (index($1, pfx) != 1) next
+            if (index($2, "N") || index($2, "R") || index($2, "T")) next
+            print $1
+            exit
+        }')
+    [ -n "$chosen" ] || fail "no inactive ${prefix}* boot environment available for rollback (specify BE_NAME explicitly)"
+    validate_be_name "$chosen"
+    printf '%s\n' "$chosen"
+}
+
+preview_projected_prune() {
+    keep_n=$1
+    planned=$2
+    command -v "$bectl_bin" >/dev/null 2>&1 || fail "bectl not found ($bectl_bin)"
+    be_list=$("$bectl_bin" list -H -C creation)
+    victims=$(printf '%s\n' "$be_list" | awk -F '\t' -v pfx="$prefix" -v keep="$keep_n" -v planned="$planned" '
+        BEGIN { count = (index(planned, pfx) == 1 ? 1 : 0) }
+        NF >= 2 {
+            if (index($1, pfx) != 1) next
+            count++
+            if (count <= keep) next
+            if (index($2, "N") || index($2, "R") || index($2, "T")) next
+            print $1
+        }')
+    if [ -z "$victims" ]; then
+        printf 'ame-be: nothing to prune\n'
+        return 0
+    fi
+    printf '%s\n' "$victims" | while IFS= read -r victim; do
+        [ -n "$victim" ] || continue
+        validate_be_name "$victim"
+        printf 'ame-be: would destroy: %s destroy %s\n' "$bectl_bin" "$victim"
+    done
+}
+
+verify_release() {
+    pubkey=
+    artifacts_dir=
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+        --pubkey|--artifacts-dir)
+            [ -n "${2:-}" ] || fail "missing value for $1"
+            case "$1" in
+            --pubkey) pubkey=$2 ;;
+            --artifacts-dir) artifacts_dir=$2 ;;
+            esac
+            shift 2
+            ;;
+        -h|--help) usage; exit 0 ;;
+        *) fail "unexpected argument: $1" ;;
+        esac
+    done
+    [ -n "$pubkey" ] || fail 'verify-release requires --pubkey PATH'
+    [ -n "$artifacts_dir" ] || fail 'verify-release requires --artifacts-dir DIR'
+    [ -f "$pubkey" ] || fail "public key not found: $pubkey"
+    [ -d "$artifacts_dir" ] || fail "artifacts directory not found: $artifacts_dir"
+
+    unset CDPATH
+    helper=${AMEOS_SIGN_RELEASE_BIN:-}
+    if [ -n "$helper" ]; then
+        command -v "$helper" >/dev/null 2>&1 || fail "sign-release not found ($helper)"
+        exec "$helper" --verify --pubkey "$pubkey" --artifacts-dir "$artifacts_dir"
+    fi
+    sibling=$(dirname "$0")/sign-release.sh
+    if [ -f "$sibling" ]; then
+        exec /bin/sh "$sibling" --verify --pubkey "$pubkey" --artifacts-dir "$artifacts_dir"
+    fi
+
+    # Installed systems may have only signify. Resolve caller-relative paths
+    # before changing into the directory referenced by the signed manifests.
+    signify_bin=${AMEOS_SIGNIFY_BIN:-signify}
+    case "$pubkey" in /*) ;; *) pubkey=$PWD/$pubkey ;; esac
+    signify_path=$(command -v "$signify_bin") || fail "signify not found ($signify_bin)"
+    case "$signify_path" in /*) ;; *) signify_path=$PWD/$signify_path ;; esac
+    cd -- "$artifacts_dir"
+    [ -f CHECKSUM.SHA256.sig ] && [ -s CHECKSUM.SHA256.sig ] ||
+        fail "missing or empty CHECKSUM.SHA256.sig in $artifacts_dir"
+    "$signify_path" -C -p "$pubkey" -x CHECKSUM.SHA256.sig
+    if [ -e CHECKSUM.SHA512.sig ] || [ -L CHECKSUM.SHA512.sig ]; then
+        [ -f CHECKSUM.SHA512.sig ] && [ -s CHECKSUM.SHA512.sig ] ||
+            fail "invalid CHECKSUM.SHA512.sig in $artifacts_dir"
+        "$signify_path" -C -p "$pubkey" -x CHECKSUM.SHA512.sig
+    fi
+    printf 'ame-update: verified signatures and artifact checksums in %s\n' "$artifacts_dir"
+}
+
+command=${1-status}
+if [ "$#" -gt 0 ]; then
+    shift
+fi
+
+case "$command" in
+-h|--help) usage ;;
+status|check)
+    [ "$#" -eq 0 ] || fail "$command takes no arguments"
+    show_version
+    if be_available; then
+        run_be status
+    else
+        printf 'boot_env=unavailable\n'
+    fi
+    if pkg_ready; then
+        "$pkg_bin" upgrade -n
+    elif [ "$command" = status ]; then
+        printf 'pkg=missing\n'
+    else
+        fail "pkg is not installed/bootstrapped ($pkg_bin)"
+    fi
+    ;;
+upgrade)
+    no_be=no
+    keep=
+    assume_yes=no
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+        --no-be) no_be=yes ;;
+        --yes) assume_yes=yes ;;
+        --dry-run) dry_run=yes ;;
+        --be-name)
+            [ -n "${2:-}" ] || fail 'missing value for --be-name'
+            validate_be_name "$2"
+            be_name=$2
+            shift
+            ;;
+        --keep-be)
+            [ -n "${2:-}" ] || fail 'missing value for --keep-be'
+            case "$2" in
+            0*|*[!0-9]*) fail '--keep-be must be a positive integer (>= 1)' ;;
+            esac
+            keep=$2
+            shift
+            ;;
+        -h|--help) usage; exit 0 ;;
+        -*) fail "unknown option: $1" ;;
+        *) fail "unexpected argument: $1" ;;
+        esac
+        shift
+    done
+    if [ "$no_be" = yes ] && { [ -n "$be_name" ] || [ -n "$keep" ]; }; then
+        fail '--no-be cannot be combined with --be-name or --keep-be'
+    fi
+    pkg_ready || fail "pkg is not installed/bootstrapped ($pkg_bin)"
+    snapshot_planned=no
+    if [ "$no_be" = no ]; then
+        if be_available; then
+            if [ -z "$be_name" ]; then
+                be_name="$prefix$(date -u +%Y%m%d-%H%M%S)"
+            fi
+            run_be snapshot "$be_name"
+            snapshot_planned=yes
+            # Keep recovery instructions visible even if pkg or prune fails.
+            if [ "$dry_run" = no ]; then
+                trap 'printf "To roll back on reboot, run: ame-update rollback %s\n" "$be_name"' EXIT
+            fi
+        elif [ -n "$be_name" ] || [ -n "$keep" ]; then
+            fail 'ZFS Boot Environments unavailable; --be-name and --keep-be require ZFS'
+        else
+            printf '%s\n' 'ame-update: warning: skipped pre-update BE snapshot (non-ZFS root or bectl unavailable)' >&2
+        fi
+    fi
+
+    set -- upgrade
+    if [ "$assume_yes" = yes ]; then
+        set -- "$@" -y
+    fi
+    if [ "$dry_run" = yes ]; then
+        printf 'ame-update: would run: %s %s\n' "$pkg_bin" "$*"
+    else
+        "$pkg_bin" "$@"
+    fi
+    if [ -n "$keep" ]; then
+        if [ "$dry_run" = yes ] && [ "$snapshot_planned" = yes ] &&
+            case "$be_name" in "${prefix}"*) true ;; *) false ;; esac; then
+            preview_projected_prune "$keep" "$be_name"
+        else
+            run_be prune --keep "$keep" --prefix "$prefix"
+        fi
+    fi
+    ;;
+rollback)
+    temp_boot=no
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+        --temp) temp_boot=yes ;;
+        --dry-run) dry_run=yes ;;
+        -h|--help) usage; exit 0 ;;
+        -*) fail "unknown option: $1" ;;
+        *)
+            [ -z "$be_name" ] || fail "unexpected argument: $1"
+            validate_be_name "$1"
+            be_name=$1
+            ;;
+        esac
+        shift
+    done
+    if [ -z "$be_name" ]; then
+        be_name=$(latest_pre_update_be)
+    fi
+    set -- rollback "$be_name"
+    if [ "$temp_boot" = yes ]; then
+        set -- "$@" --temp
+    fi
+    run_be "$@"
+    ;;
+verify-release) verify_release "$@" ;;
+*) fail "unknown command: $command (see --help)" ;;
+esac

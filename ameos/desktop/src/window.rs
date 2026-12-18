@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 use crate::{
+    apps::DesktopApp,
     lock::{IdleState, UnlockResult},
     notifications::Urgency,
     scene::{pixel_count, Action, Layout, PowerAction, Scene, Theme},
@@ -170,6 +171,29 @@ impl Desktop {
                     self.scene.notify("Звук", msg, Urgency::Low, now);
                 }
             }
+            Some(Action::BrightnessDown) => {
+                self.handle_brightness_step(-10, now);
+                return;
+            }
+            Some(Action::BrightnessUp) => {
+                self.handle_brightness_step(10, now);
+                return;
+            }
+            Some(Action::LaunchApp(idx)) => {
+                let app = self.scene.apps.get(idx).cloned();
+                self.scene.close_popups();
+                if let Some(app) = app {
+                    if let Err(error) = launch_desktop_app(&app) {
+                        eprintln!("AmeDE: launch {}: {error}", app.id);
+                        self.scene.notify(
+                            &app.name,
+                            "Не удалось запустить приложение",
+                            Urgency::Critical,
+                            now,
+                        );
+                    }
+                }
+            }
             Some(Action::Terminal) => {
                 self.scene.close_popups();
                 if let Err(error) = launch_terminal() {
@@ -275,6 +299,19 @@ impl Desktop {
             };
             self.scene.status.current.audio = Some(audio);
             self.scene.notify("Звук", msg, Urgency::Low, now);
+            self.request_redraw();
+        }
+    }
+
+    fn handle_brightness_step(&mut self, delta: i8, now: Instant) {
+        if let Some(level) = status::adjust_brightness(delta) {
+            self.scene.status.current.brightness = Some(level);
+            self.scene.notify(
+                "Яркость",
+                format!("Яркость экрана: {level}%"),
+                Urgency::Low,
+                now,
+            );
             self.request_redraw();
         }
     }
@@ -489,6 +526,12 @@ impl ApplicationHandler for Desktop {
                             Key::Named(NamedKey::AudioVolumeDown) => {
                                 self.handle_volume_step(-5, now)
                             }
+                            Key::Named(NamedKey::BrightnessUp) => {
+                                self.handle_brightness_step(10, now)
+                            }
+                            Key::Named(NamedKey::BrightnessDown) => {
+                                self.handle_brightness_step(-10, now)
+                            }
                             Key::Character("1") => {
                                 self.activate(Some(Action::Theme(Theme::Amaterasu)), now)
                             }
@@ -567,6 +610,42 @@ fn run_system_power(action: PowerAction) -> std::io::Result<()> {
             "system power actions require FreeBSD",
         ))
     }
+}
+
+fn launch_desktop_app(app: &DesktopApp) -> std::io::Result<()> {
+    let Some((program, args)) = app.exec.split_first() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty desktop entry Exec",
+        ));
+    };
+    let mut command = if app.terminal {
+        let default = if cfg!(windows) {
+            "cmd.exe"
+        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            "foot"
+        } else {
+            "xterm"
+        };
+        let terminal = std::env::var_os("AMEDE_TERMINAL").unwrap_or_else(|| default.into());
+        let mut cmd = Command::new(terminal);
+        if cfg!(windows) {
+            cmd.arg("/C").arg(program).args(args);
+        } else {
+            cmd.arg("-e").arg(program).args(args);
+        }
+        cmd
+    } else {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd
+    };
+    command.env_remove("AMEDE_LOCK_PASSCODE");
+    let mut child = command.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn launch_terminal() -> std::io::Result<()> {

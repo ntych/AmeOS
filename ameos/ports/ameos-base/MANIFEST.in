@@ -1,0 +1,12 @@
+name: "ameos-base"
+version: "@PKG_VERSION@"
+origin: "sysutils/ameos-base"
+comment: "AmeOS base system management CLIs (network, ZFS BE, updates, hardware report)"
+desc: "Core POSIX system utilities for AmeOS on FreeBSD: ame-net, ame-be, ame-update, and ameos-hw-report."
+maintainer: "ameos-dev@local"
+www: "https://github.com/ntych/AmeOS"
+abi: "FreeBSD:*:*"
+prefix: "/usr/local"
+licenses: ["BSD2CLAUSE"]
+licenselogic: "single"
+categories: ["sysutils"]

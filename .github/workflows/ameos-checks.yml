@@ -63,6 +63,8 @@ jobs:
           node ameos/tests/ports-pkg.test.mjs
       - name: Check ame-be ZFS Boot Environment helper
         run: node ameos/tests/ame-be.test.mjs
+      - name: Check ame-update transactional upgrade and rollback CLI
+        run: node ameos/tests/ame-update.test.mjs
       - name: Check ameos-hw-report hardware validation collector
         run: node ameos/tests/hw-report.test.mjs
       - name: Check signify release signing helper
@@ -123,9 +125,10 @@ jobs:
           trap 'rm -rf "$out"' EXIT
           bin=ameos/target/debug/amede
           "$bin" --theme amaterasu --preview "$out/amaterasu.png" --preview-control
-          "$bin" --theme sakura --preview "$out/sakura.png" --preview-notify --preview-power
+          "$bin" --theme sakura --preview "$out/sakura.png" --preview-launcher
+          "$bin" --theme sakura --preview "$out/sakura-power.png" --preview-notify --preview-power
           "$bin" --theme oled --preview "$out/oled.png" --preview-notify --preview-locked
-          for f in "$out/amaterasu.png" "$out/sakura.png" "$out/oled.png"; do
+          for f in "$out/amaterasu.png" "$out/sakura.png" "$out/sakura-power.png" "$out/oled.png"; do
             [ -s "$f" ]
             head -c 8 "$f" | od -An -tx1 | tr -d ' \n' | grep -qx '89504e470d0a1a0a'
           done
