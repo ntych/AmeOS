@@ -5,16 +5,17 @@
 #
 # Usage:
 #   ame-be [status | list | doctor]
-#   ame-be snapshot [NAME] [--activate] [--dry-run]
+#   ame-be snapshot [NAME] [--activate [--temp]] [--dry-run]
 #   ame-be activate NAME [--temp] [--dry-run]
 #   ame-be rollback [NAME] [--temp] [--dry-run]
-#   ame-be prune --keep N [--prefix PREFIX] [--dry-run]
+#   ame-be prune --keep N [--prefix PREFIX] [--destroy-origin] [--dry-run]
 #
 # Options:
 #   --activate        Activate newly created snapshot BE for next boot
 #   --temp            Activate BE for the next boot only (`bectl activate -t`)
 #   --keep N          Number of most recent matching BEs to keep during prune (>= 1)
 #   --prefix PREFIX   Restrict `prune` to BE names starting with PREFIX
+#   --destroy-origin  Pass `-o` to `bectl destroy` (also destroys manual origins)
 #   --dry-run         Print planned `bectl` operations without changing anything
 #   -h, --help        Show this help
 set -eu
@@ -34,6 +35,7 @@ command=
 target=
 activate_new=no
 temp_boot=no
+destroy_origin=no
 keep_count=
 prefix=
 dry_run=no
@@ -42,6 +44,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
     --activate) activate_new=yes; shift ;;
     --temp) temp_boot=yes; shift ;;
+    --destroy-origin) destroy_origin=yes; shift ;;
     --dry-run) dry_run=yes; shift ;;
     --keep|--prefix)
         [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing value for $1"
@@ -80,10 +83,11 @@ require_bectl() {
     command -v "$bectl_bin" >/dev/null 2>&1 || fail "bectl not found ($bectl_bin); ZFS Boot Environments require FreeBSD"
 }
 
-# Fetch machine-readable BE list (`name\tactive\tmount\tspace\tcreated`).
+# Fetch machine-readable BE list ordered newest-first by FreeBSD's underlying
+# numeric ZFS creation property (`-C creation`), avoiding minute-precision ties.
 fetch_be_list() {
     require_bectl
-    "$bectl_bin" list -H
+    "$bectl_bin" list -H -C creation
 }
 
 be_exists() {
@@ -147,6 +151,9 @@ doctor)
     ;;
 
 snapshot)
+    if [ "$temp_boot" = yes ] && [ "$activate_new" != yes ]; then
+        fail 'snapshot --temp requires --activate'
+    fi
     if [ -z "$target" ]; then
         target="ameos-$(date -u +%Y%m%d-%H%M%S)"
     fi
@@ -158,15 +165,24 @@ snapshot)
     if [ "$dry_run" = yes ]; then
         printf 'ame-be: would run: %s create %s\n' "$bectl_bin" "$target"
         if [ "$activate_new" = yes ]; then
-            printf 'ame-be: would run: %s activate %s\n' "$bectl_bin" "$target"
+            if [ "$temp_boot" = yes ]; then
+                printf 'ame-be: would run: %s activate -t %s\n' "$bectl_bin" "$target"
+            else
+                printf 'ame-be: would run: %s activate %s\n' "$bectl_bin" "$target"
+            fi
         fi
         exit 0
     fi
     "$bectl_bin" create "$target"
     printf 'ame-be: created boot environment %s\n' "$target"
     if [ "$activate_new" = yes ]; then
-        "$bectl_bin" activate "$target"
-        printf 'ame-be: activated %s for next boot\n' "$target"
+        if [ "$temp_boot" = yes ]; then
+            "$bectl_bin" activate -t "$target"
+            printf 'ame-be: activated %s for next boot only (-t)\n' "$target"
+        else
+            "$bectl_bin" activate "$target"
+            printf 'ame-be: activated %s for next boot\n' "$target"
+        fi
     fi
     ;;
 
@@ -199,17 +215,14 @@ rollback)
         be_exists "$be_list" "$target" || fail "boot environment not found: $target"
         chosen=$target
     else
-        # Pick the newest boot environment that is not active now (N) and not
-        # already scheduled for next boot (R/T).
+        # `bectl list -H -C creation` returns BEs newest-first by numeric ZFS
+        # creation time: select the first environment not marked N, R, or T.
         chosen=$(printf '%s\n' "$be_list" | awk -F '\t' '
-            NF >= 5 {
+            NF >= 2 {
                 if (index($2, "N") || index($2, "R") || index($2, "T")) next
-                if (best == "" || $5 >= best_ts) {
-                    best = $1
-                    best_ts = $5
-                }
-            }
-            END { print best }')
+                print $1
+                exit
+            }')
         [ -n "$chosen" ] || fail 'no inactive boot environment available for rollback'
     fi
     if [ "$dry_run" = yes ]; then
@@ -238,18 +251,15 @@ prune)
         validate_be_name "$prefix" || fail "invalid --prefix: $prefix"
     fi
     be_list=$(fetch_be_list)
-    # Sort matching BEs newest-first by creation timestamp ($5), keep the top
-    # keep_count, and ALWAYS protect any BE marked N, R, or T.
-    victims=$(printf '%s\n' "$be_list" | awk -F '\t' -v pfx="$prefix" '
-        NF >= 5 {
+    # Preserve `bectl list -H -C creation` newest-first ordering, keep the top
+    # keep_count matching BEs, and ALWAYS protect any BE marked N, R, or T.
+    victims=$(printf '%s\n' "$be_list" | awk -F '\t' -v pfx="$prefix" -v keep="$keep_count" '
+        NF >= 2 {
             if (pfx != "" && index($1, pfx) != 1) next
-            printf "%s\t%s\t%s\n", $5, $2, $1
-        }' | sort -r | awk -F '\t' -v keep="$keep_count" '
-        {
             count++
             if (count <= keep) next
             if (index($2, "N") || index($2, "R") || index($2, "T")) next
-            print $3
+            print $1
         }')
     if [ -z "$victims" ]; then
         printf 'ame-be: nothing to prune\n'
@@ -259,9 +269,17 @@ prune)
         [ -n "$victim" ] || continue
         validate_be_name "$victim" || fail "refusing to destroy unsafe BE name: $victim"
         if [ "$dry_run" = yes ]; then
-            printf 'ame-be: would destroy: %s destroy -o %s\n' "$bectl_bin" "$victim"
+            if [ "$destroy_origin" = yes ]; then
+                printf 'ame-be: would destroy: %s destroy -o %s\n' "$bectl_bin" "$victim"
+            else
+                printf 'ame-be: would destroy: %s destroy %s\n' "$bectl_bin" "$victim"
+            fi
         else
-            "$bectl_bin" destroy -o "$victim"
+            if [ "$destroy_origin" = yes ]; then
+                "$bectl_bin" destroy -o "$victim"
+            else
+                "$bectl_bin" destroy "$victim"
+            fi
             printf 'ame-be: destroyed %s\n' "$victim"
         fi
     done

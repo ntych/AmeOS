@@ -118,11 +118,15 @@ read_saved_locale() {
             ''|'#'*) continue ;;
             AMEOS_LANG=*)
                 val=${line#AMEOS_LANG=}
-                validate_locale "$val" && saved_lang=$val
+                if validate_locale "$val"; then
+                    saved_lang=$val
+                fi
                 ;;
             AMEOS_IM=*)
                 val=${line#AMEOS_IM=}
-                validate_im "$val" && saved_im=$val
+                if validate_im "$val"; then
+                    saved_im=$val
+                fi
                 ;;
             esac
         done < "$locale_env"
@@ -159,8 +163,10 @@ read_wayfire_input() {
 }
 
 active_wayfire_read_path() {
-    if [ -n "${WAYFIRE_CONFIG_FILE:-}" ] && [ -f "$WAYFIRE_CONFIG_FILE" ]; then
-        printf '%s' "$WAYFIRE_CONFIG_FILE"
+    wf_env=${WAYFIRE_CONFIG_FILE:-}
+    if [ -n "$wf_env" ] && [ -f "$wf_env" ] &&
+        [ "$wf_env" != "$wayfire_default" ] && [ ! "$wf_env" -ef "$wayfire_default" ]; then
+        printf '%s' "$wf_env"
     elif [ -f "$wayfire/wayfire.ini" ]; then
         printf '%s' "$wayfire/wayfire.ini"
     elif [ -f "$wayfire/wayfire-amede.ini" ]; then

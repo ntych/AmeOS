@@ -168,9 +168,7 @@ redact_report() {
             return line
         prefix = substr(line, 1, RSTART + RLENGTH - 1)
         tail = substr(line, RSTART + RLENGTH)
-        if (match(tail, /^"([^"\\]|\\.)*"/))
-            tail = substr(tail, RLENGTH + 1)
-        else if (match(tail, /[[:space:]]+(channel|bssid|mesh ID)[[:space:]]/))
+        if (match(tail, /[[:space:]]+(channel|bssid|mesh ID)[[:space:]]/))
             tail = substr(tail, RSTART)
         else
             tail = ""

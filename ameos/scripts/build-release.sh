@@ -54,7 +54,10 @@ while [ "$#" -gt 0 ]; do
 		--workdir) workdir=$2 ;;
 		--profile) profile=$2 ;;
 		--packages-dir) packages_dir=$2 ;;
-		--sign-key) sign_key=$2 ;;
+		--sign-key)
+			[ -n "$2" ] || fail 'missing value for --sign-key'
+			sign_key=$2
+			;;
 		esac
 		shift 2
 		;;
@@ -102,6 +105,11 @@ if [ -n "$sign_key" ]; then
 		fail '--sign-key must use simple path components' ;;
 	esac
 	[ -f "$sign_key" ] || fail "signing key not found: $sign_key"
+	sign_key_dir=$(cd "$(dirname "$sign_key")" && pwd -P)
+	sign_key="$sign_key_dir/$(basename "$sign_key")"
+	case "$sign_key" in
+	"$root/"*|"$workdir/"*) fail '--sign-key must be stored outside the source checkout and workdir' ;;
+	esac
 fi
 
 base=$(cat "$root/ameos/base-revision")
@@ -152,6 +160,11 @@ if [ "$with_packages" = yes ]; then
 		done
 		[ -d "$packages_dir" ] || fail "pre-staged package repo directory not found: $packages_dir"
 		packages_dir=$(cd "$packages_dir" && pwd -P)
+		if [ -n "$sign_key" ]; then
+			case "$sign_key" in
+			"$packages_dir/"*) fail '--sign-key must not reside inside --packages-dir (offline media would embed the private key)' ;;
+			esac
+		fi
 		sh "$root/ameos/scripts/stage-desktop-packages.sh" \
 			--verify --profile "$profile" --destdir "$packages_dir" >/dev/null
 	fi

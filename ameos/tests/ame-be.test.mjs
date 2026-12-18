@@ -49,15 +49,26 @@ function check(name, fn) {
 }
 
 try {
+  // Fixture ordered newest-first as returned by `bectl list -H -C creation`,
+  // including two same-minute BEs (`ameos-alpha` newer than `ameos-zeta`) to
+  // verify creation order is preserved rather than broken by name sorting.
   fs.writeFileSync(beFixture,
-    'default\t-\t-\t512M\t2026-10-01 10:00\n' +
-    'ameos-20261110\t-\t-\t1.2G\t2026-11-10 12:00\n' +
-    'ameos-20261201\t-\t-\t1.4G\t2026-12-01 09:30\n' +
-    'ameos-20261218\tNR\t/\t2.1G\t2026-12-18 08:00\n');
+    'ameos-20261218\tNR\t/\t2.1G\t2026-12-18 08:00\n' +
+    'ameos-alpha\t-\t-\t1.4G\t2026-12-01 09:30\n' +
+    'ameos-zeta\t-\t-\t1.2G\t2026-12-01 09:30\n' +
+    'default\t-\t-\t512M\t2026-10-01 10:00\n');
   fs.writeFileSync(fakeBectl, `#!/bin/sh
 case "$1" in
 list)
-  if [ "\${2:-}" = -H ]; then cat "${posix(beFixture)}"; else printf 'BE Active Mount Space Created\\n'; cat "${posix(beFixture)}"; fi
+  if [ "\${2:-}" = -H ] && [ "\${3:-}" = -C ] && [ "\${4:-}" = creation ]; then
+    cat "${posix(beFixture)}"
+  elif [ "$#" -eq 1 ]; then
+    printf 'BE Active Mount Space Created\\n'
+    cat "${posix(beFixture)}"
+  else
+    echo "unexpected bectl list args: $*" >&2
+    exit 3
+  fi
   ;;
 check) exit 0 ;;
 create|activate|destroy)
@@ -91,27 +102,32 @@ esac
     assert.match(doc.stdout, /^ame_loader_rc=present/m);
   });
 
-  check('snapshot creates and optionally activates BE while rejecting duplicates', () => {
+  check('snapshot creates and optionally activates (including --temp) while rejecting duplicates', () => {
     fs.writeFileSync(beLog, '');
-    const dry = run([script, 'snapshot', 'ameos-test-1', '--activate', '--dry-run']);
+    const dry = run([script, 'snapshot', 'ameos-test-1', '--activate', '--temp', '--dry-run']);
     assert.equal(dry.status, 0, dry.stderr);
     assert.match(dry.stdout, /would run: .*create ameos-test-1/);
+    assert.match(dry.stdout, /would run: .*activate -t ameos-test-1/);
     assert.equal(fs.readFileSync(beLog, 'utf8'), '');
 
-    const real = run([script, 'snapshot', 'ameos-test-1', '--activate']);
+    const real = run([script, 'snapshot', 'ameos-test-1', '--activate', '--temp']);
     assert.equal(real.status, 0, real.stderr);
-    assert.equal(fs.readFileSync(beLog, 'utf8'), 'create ameos-test-1\nactivate ameos-test-1\n');
+    assert.equal(fs.readFileSync(beLog, 'utf8'), 'create ameos-test-1\nactivate -t ameos-test-1\n');
+
+    const badTemp = run([script, 'snapshot', 'ameos-test-2', '--temp']);
+    assert.notEqual(badTemp.status, 0);
+    assert.match(badTemp.stderr, /requires --activate/);
 
     const dup = run([script, 'snapshot', 'ameos-20261218']);
     assert.notEqual(dup.status, 0);
     assert.match(dup.stderr, /already exists/);
   });
 
-  check('rollback selects newest inactive BE automatically and supports --temp', () => {
+  check('rollback selects newest inactive BE by -C creation order (breaking same-minute ties)', () => {
     fs.writeFileSync(beLog, '');
     const r1 = run([script, 'rollback']);
     assert.equal(r1.status, 0, r1.stderr);
-    assert.equal(fs.readFileSync(beLog, 'utf8'), 'activate ameos-20261201\n');
+    assert.equal(fs.readFileSync(beLog, 'utf8'), 'activate ameos-alpha\n');
 
     fs.writeFileSync(beLog, '');
     const r2 = run([script, 'rollback', 'default', '--temp']);
@@ -119,17 +135,22 @@ esac
     assert.equal(fs.readFileSync(beLog, 'utf8'), 'activate -t default\n');
   });
 
-  check('prune respects --keep and --prefix and never destroys active NR/T environments', () => {
+  check('prune preserves -C creation order, omits -o by default, and never destroys active NR/T BEs', () => {
     fs.writeFileSync(beLog, '');
     const r = run([script, 'prune', '--keep', '2', '--prefix', 'ameos-']);
     assert.equal(r.status, 0, r.stderr);
-    // Matching ameos-*: 20261218 (NR), 20261201 (kept), 20261110 (destroyed); `default` untouched!
-    assert.equal(fs.readFileSync(beLog, 'utf8'), 'destroy -o ameos-20261110\n');
+    // Matching ameos-*: 20261218 (NR), ameos-alpha (kept), ameos-zeta (destroyed without -o); `default` untouched!
+    assert.equal(fs.readFileSync(beLog, 'utf8'), 'destroy ameos-zeta\n');
+
+    fs.writeFileSync(beLog, '');
+    const rOpt = run([script, 'prune', '--keep', '2', '--prefix', 'ameos-', '--destroy-origin']);
+    assert.equal(rOpt.status, 0, rOpt.stderr);
+    assert.equal(fs.readFileSync(beLog, 'utf8'), 'destroy -o ameos-zeta\n');
 
     // Even with --keep 1 when oldest BE is marked N, active BE must never be destroyed
     fs.writeFileSync(beFixture,
-      'ameos-old\tN\t/\t1G\t2026-01-01 00:00\n' +
-      'ameos-new\tR\t-\t1G\t2026-12-01 00:00\n');
+      'ameos-new\tR\t-\t1G\t2026-12-01 00:00\n' +
+      'ameos-old\tN\t/\t1G\t2026-01-01 00:00\n');
     fs.writeFileSync(beLog, '');
     const r2 = run([script, 'prune', '--keep', '1', '--prefix', 'ameos-']);
     assert.equal(r2.status, 0, r2.stderr);

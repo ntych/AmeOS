@@ -66,7 +66,7 @@ try {
       '--manifest', posix(path.join(source, 'packages/i18n-ja.pkglist')),
     ]);
     assert.equal(pkgCheck.status, 0, pkgCheck.stderr);
-    assert.match(pkgCheck.stdout, /contains 4 packages/);
+    assert.match(pkgCheck.stdout, /contains 7 packages/);
   });
 
   check('presets and read-only status work without mutating XDG_CONFIG_HOME', () => {
@@ -102,13 +102,39 @@ try {
     assert.equal(fs.readFileSync(systemWf, 'utf8'), sysBase);
 
     // Switching back to en removes fcitx5 autostart while preserving amede = amede
-    const r2 = run([script, 'set', '--preset', 'en'], { XDG_CONFIG_HOME: posix(cfg) });
+    const r2 = run([script, 'set', '--preset', 'en'], {
+      XDG_CONFIG_HOME: posix(cfg),
+      WAYFIRE_CONFIG_FILE: posix(systemWf),
+    });
     assert.equal(r2.status, 0, r2.stderr);
     const wf2 = fs.readFileSync(path.join(cfg, 'wayfire/wayfire.ini'), 'utf8');
     assert.match(wf2, /^kb_layout = us$/m);
     assert.match(wf2, /^kb_options =$/m);
     assert.doesNotMatch(wf2, /fcitx5 =/);
     assert.match(wf2, /^amede = amede$/m);
+
+    // Even when WAYFIRE_CONFIG_FILE still exports the system default, status and
+    // incremental `set --im fcitx5` must read the user's wayfire.ini (keeping `us`).
+    const st = run([script, 'status'], {
+      XDG_CONFIG_HOME: posix(cfg),
+      WAYFIRE_CONFIG_FILE: posix(systemWf),
+    });
+    assert.equal(st.status, 0, st.stderr);
+    assert.match(st.stdout, /^kb_layout=us$/m);
+    const r3 = run([script, 'set', '--im', 'fcitx5'], {
+      XDG_CONFIG_HOME: posix(cfg),
+      WAYFIRE_CONFIG_FILE: posix(systemWf),
+    });
+    assert.equal(r3.status, 0, r3.stderr);
+    const wf3 = fs.readFileSync(path.join(cfg, 'wayfire/wayfire.ini'), 'utf8');
+    assert.match(wf3, /^kb_layout = us$/m);
+    assert.match(wf3, /^fcitx5 = fcitx5 -d$/m);
+
+    // Malformed trailing line in locale.env must be ignored without aborting under set -e
+    fs.writeFileSync(path.join(cfg, 'amede/locale.env'), 'AMEOS_LANG=en_US.UTF-8\nAMEOS_IM=broken\n');
+    const stBad = run([script, 'status'], { XDG_CONFIG_HOME: posix(cfg) });
+    assert.equal(stBad.status, 0, stBad.stderr);
+    assert.match(stBad.stdout, /^im=none$/m);
   });
 
   check('preserves user Wayfire sections, inline comments, and updates duplicate keys idempotently', () => {

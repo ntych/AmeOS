@@ -77,15 +77,25 @@ try {
     assert.equal(fs.existsSync(cfg), false);
   });
 
-  check('end-to-end non-interactive setup configures theme, locale, video group (via pw), and passcode', () => {
-    const cfg = path.join(temp, 'full-cfg');
+  check('end-to-end non-interactive setup configures target user HOME, theme, locale, video group, and passcode', () => {
+    const targetHome = path.join(temp, 'alice-home');
+    const cfg = path.join(targetHome, '.config');
+    const rootCfg = path.join(temp, 'root-config');
     const bin = path.join(temp, 'mock-bin');
     const pwLog = path.join(temp, 'pw.log');
     const passLog = path.join(temp, 'pass.log');
     fs.mkdirSync(bin, { recursive: true });
+    fs.mkdirSync(targetHome, { recursive: true });
 
     const fakePw = path.join(bin, 'pw');
-    fs.writeFileSync(fakePw, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${posix(pwLog)}"\nexit 0\n`);
+    fs.writeFileSync(fakePw, `#!/bin/sh
+if [ "$1" = usershow ]; then
+  printf 'alice:*:1001:1001::0:0:Alice:${posix(targetHome)}:/bin/sh\\n'
+  exit 0
+fi
+printf '%s\\n' "$*" >> "${posix(pwLog)}"
+exit 0
+`);
     fs.chmodSync(fakePw, 0o755);
 
     const fakeId = path.join(bin, 'id');
@@ -93,7 +103,7 @@ try {
     fs.chmodSync(fakeId, 0o755);
 
     const fakeAmede = path.join(bin, 'amede');
-    fs.writeFileSync(fakeAmede, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${posix(passLog)}"\nexit 0\n`);
+    fs.writeFileSync(fakeAmede, `#!/bin/sh\nprintf '%s|HOME=%s|XDG=%s\\n' "$*" "$HOME" "$XDG_CONFIG_HOME" >> "${posix(passLog)}"\nexit 0\n`);
     fs.chmodSync(fakeAmede, 0o755);
 
     const fakeRunAs = path.join(bin, 'runas');
@@ -104,7 +114,8 @@ try {
       script, '--non-interactive', '--user', 'alice', '--theme', 'oled',
       '--preset', 'ru-en-ja', '--set-passcode',
     ], {
-      XDG_CONFIG_HOME: posix(cfg),
+      HOME: posix(path.join(temp, 'root-home')),
+      XDG_CONFIG_HOME: posix(rootCfg),
       PATH: `${posix(bin)}:/mingw64/bin:/usr/bin:/bin`,
       AMEOS_CURRENT_USER: 'root',
       AMEOS_CURRENT_UID: '0',
@@ -113,13 +124,30 @@ try {
     });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(fs.readFileSync(pwLog, 'utf8').trim(), 'groupmod video -m alice');
-    assert.equal(fs.readFileSync(passLog, 'utf8').trim(), '--set-passcode');
+    assert.equal(
+      fs.readFileSync(passLog, 'utf8').trim(),
+      `--set-passcode|HOME=${posix(targetHome)}|XDG=${posix(cfg)}`,
+    );
+    assert.equal(fs.existsSync(rootCfg), false, 'root XDG_CONFIG_HOME must not be modified');
     assert.equal(fs.readFileSync(path.join(cfg, 'amede/theme'), 'utf8'), 'OLED\n');
     assert.match(fs.readFileSync(path.join(cfg, 'amede/locale.env'), 'utf8'), /^AMEOS_IM=fcitx5$/m);
     const wf = fs.readFileSync(path.join(cfg, 'wayfire/wayfire.ini'), 'utf8');
     assert.match(wf, /^background_color = 0\.000 0\.000 0\.000 1\.000$/m);
     assert.match(wf, /^fcitx5 = fcitx5 -d$/m);
     assert.match(r.stdout, /video_group=added/);
+  });
+
+  check('--non-interactive --set-passcode rejects TTY stdin before making changes', () => {
+    const cfg = path.join(temp, 'tty-cfg');
+    const r = run([script, '--non-interactive', '--set-passcode', '--theme', 'sakura'], {
+      XDG_CONFIG_HOME: posix(cfg),
+      AMEOS_CURRENT_USER: 'alice',
+      AMEOS_CURRENT_UID: '1000',
+      AMEOS_ASSUME_TTY: 'yes',
+    });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /requires piping the passcode on stdin/);
+    assert.equal(fs.existsSync(cfg), false);
   });
 
   check('--require-video-group fails cleanly when non-root lacks video group', () => {

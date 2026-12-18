@@ -80,6 +80,7 @@ const network = `em0: flags=8863<UP,BROADCAST>
 wlan0:
     ssid HomeNet channel 6 bssid 00:11:22:33:44:55
     ssid "Private Guest Wi-Fi" channel 1
+    ssid "Dana"s guest Wi-Fi" channel 36 bssid 66:77:88:99:aa:bb
 lo0:
     inet 127.0.0.1
     inet6 ::1 prefixlen 128`;
@@ -179,12 +180,13 @@ EOF`);
 
   check('default redaction masks identifiers and preserves loopback and interface details', () => {
     assert.match(report, /^Redaction: on$/m);
-    assert.doesNotMatch(report, /aA:bb:CC|00:11:22|192\.0\.2|198\.51\.100|fe80:|2001:|HomeNet|Private|Guest Wi-Fi/);
+    assert.doesNotMatch(report, /aA:bb:CC|00:11:22|66:77:88|192\.0\.2|198\.51\.100|fe80:|2001:|HomeNet|Private|Guest Wi-Fi|Dana|guest Wi-Fi/);
     assert.match(report, /ether <redacted-mac>/);
     assert.match(report, /inet <redacted-ipv4> netmask 0xffffff00 broadcast <redacted-ipv4>/);
     assert.equal(report.match(/<redacted-ipv6>/g)?.length, 4);
     assert.match(report, /ssid <redacted> channel 6 bssid <redacted-mac>/);
     assert.match(report, /ssid <redacted> channel 1/);
+    assert.match(report, /ssid <redacted> channel 36 bssid <redacted-mac>/);
     assert.match(report, /inet 127\.0\.0\.1\n +inet6 ::1 prefixlen 128/);
   });
 

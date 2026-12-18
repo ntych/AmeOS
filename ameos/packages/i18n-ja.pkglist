@@ -4,14 +4,18 @@
 #   - ameos/scripts/check-desktop-packages.sh --manifest ameos/packages/i18n-ja.pkglist
 #   - ameos/scripts/install-desktop-packages.sh --manifest ameos/packages/i18n-ja.pkglist --apply
 #
-# Provides Noto Japanese CJK fonts and Fcitx5 + Anthy from official FreeBSD pkg.
+# Provides Noto Japanese CJK fonts and Fcitx5 + Anthy (plus GTK3/GTK4/Qt6
+# IM modules matched by `amede-session`) from official FreeBSD pkg.
 # Users preferring Mozc can build `ja-fcitx5-mozc` from the community mozc-ports
 # overlay; `ja-fcitx5-cskk` and `ja-fcitx5-skk` are also available in FreeBSD pkg.
 
 # Japanese / CJK fonts
 noto-jp
 
-# Wayland/XWayland Input Method Engine (Fcitx5 + Anthy)
+# Wayland/XWayland Input Method Engine (Fcitx5 + toolkit modules + Anthy)
 fcitx5
 fcitx5-configtool
+fcitx5-gtk3
+fcitx5-gtk4
+fcitx5-qt6
 ja-fcitx5-anthy

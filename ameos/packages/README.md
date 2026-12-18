@@ -13,7 +13,8 @@ packages (`dejavu`, `liberation-fonts-ttf`).
 ## `i18n-ja.pkglist`
 
 Optional Japanese CJK font and Wayland IME manifest (`noto-jp`, `fcitx5`,
-`fcitx5-configtool`, `ja-fcitx5-anthy`) using official FreeBSD `pkg` names.
+`fcitx5-configtool`, `fcitx5-gtk3`, `fcitx5-gtk4`, `fcitx5-qt6`,
+`ja-fcitx5-anthy`) using official FreeBSD `pkg` names.
 Validate and install with `--manifest ameos/packages/i18n-ja.pkglist`:
 
 ```sh

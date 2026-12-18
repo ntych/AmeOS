@@ -458,9 +458,20 @@ cat "$msg" >> "$out"`);
     );
   });
 
-  check('--sign-key validates path and signs CHECKSUM.SHA256/SHA512 on release build', () => {
+  check('--sign-key validates path, blocks unsafe key locations, and signs CHECKSUM.SHA256/SHA512', () => {
+    reject(invoke(['--plan', '--sign-key', '']), /missing value for --sign-key/);
     reject(invoke(['--plan', '--sign-key', 'relative/key.sec']), /must be an absolute path/);
     reject(invoke(['--plan', '--sign-key', posix(path.join(temp, 'missing.sec'))]), /signing key not found/);
+    // Secret key inside --packages-dir must be rejected so ISO media never embeds it.
+    const leakRepo = path.join(temp, 'pkg-with-key');
+    fs.mkdirSync(leakRepo, { recursive: true });
+    const leakedKey = path.join(leakRepo, 'release.sec');
+    fs.writeFileSync(leakedKey, 'SECRET\n');
+    reject(
+      invoke(['--plan', '--profile', 'desktop-amd64', '--packages-dir', posix(leakRepo), '--sign-key', posix(leakedKey)]),
+      /must not reside inside --packages-dir/,
+    );
+
     const key = path.join(temp, 'release.sec');
     fs.writeFileSync(key, 'untrusted comment: sec\nSECRET\n');
     const plan = invoke(['--plan', '--sign-key', posix(key)]);

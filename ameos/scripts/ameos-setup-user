@@ -73,6 +73,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ "$skip_video:$require_video" != yes:yes ] || fail '--skip-video-group and --require-video-group are mutually exclusive'
+if [ "$non_interactive" = yes ] && [ "$set_passcode" = yes ]; then
+    if [ -t 0 ] || [ "${AMEOS_ASSUME_TTY:-no}" = yes ]; then
+        fail '--non-interactive --set-passcode requires piping the passcode on stdin (cannot prompt on a TTY)'
+    fi
+fi
 
 current_user=${AMEOS_CURRENT_USER:-$(id -un)}
 current_uid=${AMEOS_CURRENT_UID:-$(id -u)}
@@ -181,18 +186,49 @@ amede_bin=$(find_helper "${AMEOS_AMEDE_BIN:-}" amede)
 [ -n "$theme_bin" ] || fail 'ame-theme not found in PATH or script directory'
 [ -n "$locale_bin" ] || fail 'ame-locale not found in PATH or script directory'
 
-# Resolve target user's home directory when configuring another user as root.
+resolve_user_home() {
+    user=$1
+    if [ -n "${AMEOS_TARGET_HOME:-}" ]; then
+        printf '%s' "$AMEOS_TARGET_HOME"
+        return 0
+    fi
+    home_path=
+    if command -v pw >/dev/null 2>&1; then
+        home_path=$(pw usershow "$user" 2>/dev/null | awk -F: 'NR == 1 { print $9 }')
+    fi
+    if [ -z "$home_path" ] && command -v getent >/dev/null 2>&1; then
+        home_path=$(getent passwd "$user" 2>/dev/null | awk -F: 'NR == 1 { print $6 }')
+    fi
+    if [ -z "$home_path" ] && [ -r /etc/passwd ]; then
+        home_path=$(awk -F: -v u="$user" '$1 == u { print $6; exit }' /etc/passwd)
+    fi
+    [ -n "$home_path" ] || fail "could not determine home directory for user: $user"
+    printf '%s' "$home_path"
+}
+
+# Resolve target user's home directory when configuring another user as root,
+# avoiding FreeBSD `su -m` inheriting root's HOME and XDG_* paths.
 run_as_target() {
     if [ "$target_user" = "$current_user" ]; then
         "$@"
         return $?
     fi
     [ "$current_uid" -eq 0 ] || fail "must be root to configure another user ($target_user)"
+    target_home=$(resolve_user_home "$target_user")
+    target_home=${target_home%/}
     if [ -n "${AMEOS_RUN_AS_USER:-}" ]; then
-        "$AMEOS_RUN_AS_USER" "$target_user" "$@"
+        env -u XDG_RUNTIME_DIR \
+            HOME="$target_home" \
+            USER="$target_user" \
+            LOGNAME="$target_user" \
+            XDG_CONFIG_HOME="$target_home/.config" \
+            XDG_CACHE_HOME="$target_home/.cache" \
+            XDG_DATA_HOME="$target_home/.local/share" \
+            "$AMEOS_RUN_AS_USER" "$target_user" "$@"
         return $?
     fi
-    su -m "$target_user" -c 'exec "$@"' -- _ "$@"
+    su -m "$target_user" -c 'home=$1; user=$2; shift 2; exec env -u XDG_RUNTIME_DIR HOME="$home" USER="$user" LOGNAME="$user" XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache" XDG_DATA_HOME="$home/.local/share" "$@"' \
+        -- _ "$target_home" "$target_user" "$@"
 }
 
 printf 'ameos-setup-user: user=%s theme=%s preset=%s\n' \
