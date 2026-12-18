@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
+pub use crate::theme::Theme;
+use crate::theme::ThemePalette;
 use crate::{
+    config,
     lock::{IdleState, LockScreen},
     notifications::{close_button_rect, toast_rect, NotificationCenter, Urgency},
     status::{StatusPoller, SystemStatus},
@@ -21,43 +24,6 @@ pub fn pixel_count(width: u32, height: u32) -> Result<usize, &'static str> {
         .filter(|&size| (1..=16_777_216).contains(&size))
         .map(|size| size as usize)
         .ok_or("unsupported frame dimensions")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Theme {
-    Amaterasu,
-    Sakura,
-    Oled,
-}
-
-impl Theme {
-    pub const ALL: [Self; 3] = [Self::Amaterasu, Self::Sakura, Self::Oled];
-
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|theme| theme.name().eq_ignore_ascii_case(name))
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Amaterasu => "Amaterasu",
-            Self::Sakura => "Sakura",
-            Self::Oled => "OLED",
-        }
-    }
-
-    pub fn accent(self) -> Color {
-        hex(match self {
-            Self::Amaterasu => 0xbea5ff,
-            Self::Sakura => 0xffb1c8,
-            Self::Oled => 0xc5cfdd,
-        })
-    }
-}
-
-pub const fn hex(value: u32) -> Color {
-    Color::rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +241,8 @@ pub struct Scene {
     pub status: StatusPoller,
     spool_path: Option<PathBuf>,
     spool_dir: Option<PathBuf>,
+    theme_file: Option<PathBuf>,
+    last_theme_file_value: Option<Theme>,
     last_spool_poll: Instant,
     last_minute_bucket: u64,
     last_oled_shift: (i32, i32),
@@ -300,6 +268,10 @@ impl Scene {
             status: StatusPoller::new(SystemStatus::empty()),
             spool_path: NotificationCenter::default_spool_path(),
             spool_dir: NotificationCenter::default_spool_dir(),
+            theme_file: config::theme_file_path(),
+            last_theme_file_value: config::theme_file_path()
+                .as_deref()
+                .and_then(config::load_theme_from_file),
             last_spool_poll: now,
             last_minute_bucket: current_minute_bucket(),
             last_oled_shift: (0, 0),
@@ -322,6 +294,8 @@ impl Scene {
             status: StatusPoller::new(SystemStatus::empty()),
             spool_path: None,
             spool_dir: None,
+            theme_file: None,
+            last_theme_file_value: None,
             last_spool_poll: now,
             last_minute_bucket: current_minute_bucket(),
             last_oled_shift: (0, 0),
@@ -335,6 +309,11 @@ impl Scene {
         self.launcher = false;
         self.power_menu = false;
         self.pending_power = None;
+    }
+
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    pub fn record_synced_theme(&mut self, theme: Theme) {
+        self.last_theme_file_value = Some(theme);
     }
 
     pub fn notify(
@@ -369,6 +348,7 @@ impl Scene {
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut notif_changed = self.notifications.prune_expired(now);
+        let mut external_theme_changed = false;
 
         if now.saturating_duration_since(self.last_spool_poll) >= SPOOL_POLL_INTERVAL {
             self.last_spool_poll = now;
@@ -382,9 +362,20 @@ impl Scene {
                     notif_changed = true;
                 }
             }
+            if let Some(path) = &self.theme_file {
+                if let Some(disk_theme) = config::load_theme_from_file(path) {
+                    if self.last_theme_file_value != Some(disk_theme) {
+                        self.last_theme_file_value = Some(disk_theme);
+                        if self.theme != disk_theme {
+                            self.theme = disk_theme;
+                            external_theme_changed = true;
+                        }
+                    }
+                }
+            }
         }
 
-        let mut changed = false;
+        let mut changed = external_theme_changed;
         if self.lock.tick(self.theme, now) {
             if self.lock.is_locked() {
                 self.close_popups();
@@ -442,7 +433,7 @@ impl Scene {
             let to_next_min = 60 - (secs_now % 60);
             consider(now.checked_add(Duration::from_secs(to_next_min)));
         }
-        if self.spool_path.is_some() || self.spool_dir.is_some() {
+        if self.spool_path.is_some() || self.spool_dir.is_some() || self.theme_file.is_some() {
             consider(self.last_spool_poll.checked_add(SPOOL_POLL_INTERVAL));
         }
         earliest
@@ -489,15 +480,16 @@ impl Scene {
             layout,
             font: &self.font,
         };
-        let fg = hex(0xf8f4ff);
-        let muted = hex(0xc7bed5);
-        let accent = self.theme.accent();
-        let panel = Color::rgba(18, 14, 28, 224);
+        let p = self.theme.palette();
+        let fg = p.fg;
+        let muted = p.muted;
+        let accent = p.accent;
+        let panel = p.surface;
 
         // Top panel
         frame.rounded(Rect::new(22, 16, (layout.width - 44) as u32, 50), 14, panel);
         frame.rounded(Rect::new(36, 28, 26, 26), 8, accent);
-        frame.rounded(Rect::new(42, 35, 14, 12), 4, hex(0x272036));
+        frame.rounded(Rect::new(42, 35, 14, 12), 4, p.logo_inner);
         frame.rect(Rect::new(47, 37, 4, 8), accent);
         frame.text(74, 47, 20.0, fg, "AmeDE");
 
@@ -563,7 +555,7 @@ impl Scene {
                 8,
                 Color {
                     a: if dnd { 60 } else { 28 },
-                    ..if dnd { hex(0xff8fa3) } else { accent }
+                    ..if dnd { p.danger_soft } else { accent }
                 },
             );
         }
@@ -585,7 +577,7 @@ impl Scene {
             dnd_rect.y + 22,
             dnd_rect.width as i32 - 14,
             12.0,
-            if dnd { hex(0xffb1c8) } else { fg },
+            if dnd { p.danger_text } else { fg },
             &dnd_label,
         );
 
@@ -614,22 +606,16 @@ impl Scene {
                 8,
                 Color {
                     a: if self.power_menu { 60 } else { 36 },
-                    ..hex(0xff8fa3)
+                    ..p.danger_soft
                 },
             );
         }
         let pwr_cx = pwr_rect.x + pwr_rect.width as i32 / 2;
         let pwr_cy = pwr_rect.y + pwr_rect.height as i32 / 2;
-        frame.rounded(Rect::new(pwr_cx - 8, pwr_cy - 8, 16, 16), 8, hex(0xff8fa3));
-        frame.rounded(
-            Rect::new(pwr_cx - 5, pwr_cy - 5, 10, 10),
-            5,
-            Color::rgba(18, 14, 28, 255),
-        );
-        frame.rect(
-            Rect::new(pwr_cx - 3, pwr_cy - 9, 6, 5),
-            Color::rgba(18, 14, 28, 255),
-        );
+        let panel_opaque = Color { a: 255, ..panel };
+        frame.rounded(Rect::new(pwr_cx - 8, pwr_cy - 8, 16, 16), 8, p.danger_soft);
+        frame.rounded(Rect::new(pwr_cx - 5, pwr_cy - 5, 10, 10), 5, panel_opaque);
+        frame.rect(Rect::new(pwr_cx - 3, pwr_cy - 9, 6, 5), panel_opaque);
         frame.rounded(Rect::new(pwr_cx - 1, pwr_cy - 10, 2, 8), 1, fg);
 
         // Bottom dock
@@ -643,7 +629,7 @@ impl Scene {
             if hover == Some(action) || index == 0 && self.launcher {
                 frame.rounded(r, 11, Color { a: 44, ..accent });
             }
-            frame.rounded(Rect::new(r.x + 10, r.y + 10, 32, 32), 9, hex(0x382b4c));
+            frame.rounded(Rect::new(r.x + 10, r.y + 10, 32, 32), 9, p.icon_bg);
             if index == 0 {
                 for y in [0, 7] {
                     for x in [0, 7] {
@@ -659,7 +645,7 @@ impl Scene {
         // Application launcher menu
         if self.launcher && !self.lock.is_locked() {
             let r = layout.launcher();
-            frame.rounded(r, 16, panel);
+            frame.rounded(r, 16, Color { a: 248, ..panel });
             frame.text(r.x + 19, r.y + 29, 16.0, fg, "Приложения");
             for (idx, action, label, shortcut) in [
                 (0, Action::Terminal, "Открыть терминал", "T"),
@@ -685,12 +671,12 @@ impl Scene {
 
         // Notification toasts (never reveal notification text on lock screen)
         if !self.lock.is_locked() {
-            self.draw_notifications(&mut frame, layout, hover, fg, muted, accent);
+            self.draw_notifications(&mut frame, layout, hover, p);
         }
 
         // Power & session dropdown menu (rendered above toasts while unlocked)
         if self.power_menu && !self.lock.is_locked() {
-            self.draw_power_menu(&mut frame, layout, hover, fg, muted, accent, panel);
+            self.draw_power_menu(&mut frame, layout, hover, p);
         }
 
         // Idle dimming veil (especially important for OLED static chrome protection)
@@ -700,26 +686,29 @@ impl Scene {
 
         // Lock screen overlay
         if self.lock.is_locked() {
-            self.draw_lock_screen(&mut frame, layout, hover, now, fg, muted, accent);
+            self.draw_lock_screen(&mut frame, layout, hover, now, p);
         }
 
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_power_menu(
         &self,
         frame: &mut Frame<'_>,
         layout: Layout,
         hover: Option<Action>,
-        fg: Color,
-        muted: Color,
-        accent: Color,
-        panel: Color,
+        p: &ThemePalette,
     ) {
         let r = layout.power_menu();
-        frame.rounded(r, 14, panel);
-        frame.text(r.x + 16, r.y + 25, 14.0, muted, "Сеанс и питание");
+        frame.rounded(
+            r,
+            14,
+            Color {
+                a: 248,
+                ..p.surface
+            },
+        );
+        frame.text(r.x + 16, r.y + 25, 14.0, p.muted, "Сеанс и питание");
 
         let items = [
             (0, Action::Lock, "Заблокировать", Some("L"), false),
@@ -769,7 +758,7 @@ impl Scene {
             );
             let is_hovered = hover == Some(action);
             if confirming || is_hovered {
-                let tint = if destructive { hex(0xff6b8b) } else { accent };
+                let tint = if destructive { p.danger } else { p.accent };
                 frame.rounded(
                     item,
                     8,
@@ -780,11 +769,11 @@ impl Scene {
                 );
             }
             let text_color = if confirming {
-                hex(0xffb1c8)
+                p.danger_text
             } else if destructive {
-                hex(0xff9bb0)
+                p.danger_soft
             } else {
-                fg
+                p.fg
             };
             frame.text_clipped(
                 item.x + 12,
@@ -799,7 +788,7 @@ impl Scene {
                     item.x + item.width as i32 - 22,
                     item.y + 24,
                     12.5,
-                    accent,
+                    p.accent,
                     key,
                 );
             }
@@ -811,26 +800,23 @@ impl Scene {
         frame: &mut Frame<'_>,
         layout: Layout,
         hover: Option<Action>,
-        fg: Color,
-        muted: Color,
-        accent: Color,
+        p: &ThemePalette,
     ) {
-        let card_bg = Color::rgba(22, 17, 34, 236);
         for (index, notif) in self.notifications.visible().into_iter().enumerate() {
             let r = toast_rect(layout.width, index);
             let strip_color = match notif.urgency {
-                Urgency::Critical => hex(0xff6b8b),
-                Urgency::Normal => accent,
-                Urgency::Low => muted,
+                Urgency::Critical => p.danger,
+                Urgency::Normal => p.accent,
+                Urgency::Low => p.muted,
             };
             let is_hovered = hover == Some(Action::DismissNotification(notif.id));
             frame.rounded(
                 r,
                 12,
                 if is_hovered {
-                    Color::rgba(34, 27, 50, 244)
+                    p.surface_hover
                 } else {
-                    card_bg
+                    p.surface_alt
                 },
             );
             frame.rounded(
@@ -850,47 +836,34 @@ impl Scene {
                     },
                 );
             }
-            frame.text(close.x + 6, close.y + 16, 14.0, muted, "×");
+            frame.text(close.x + 6, close.y + 16, 14.0, p.muted, "×");
 
             let text_max = r.width as i32 - 54;
-            frame.text_clipped(r.x + 18, r.y + 26, text_max, 14.0, fg, &notif.title);
+            frame.text_clipped(r.x + 18, r.y + 26, text_max, 14.0, p.fg, &notif.title);
             if !notif.body.is_empty() {
-                frame.text_clipped(r.x + 18, r.y + 49, text_max, 12.5, muted, &notif.body);
+                frame.text_clipped(r.x + 18, r.y + 49, text_max, 12.5, p.muted, &notif.body);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_lock_screen(
         &self,
         frame: &mut Frame<'_>,
         layout: Layout,
         hover: Option<Action>,
         now: Instant,
-        fg: Color,
-        muted: Color,
-        accent: Color,
+        p: &ThemePalette,
     ) {
-        let veil = if self.theme == Theme::Oled {
-            Color::rgba(0, 0, 0, 244)
-        } else {
-            Color::rgba(10, 8, 18, 218)
-        };
-        frame.fill_screen(veil);
+        frame.fill_screen(p.lock_veil);
 
         let shift = self.lock.oled_shift(self.theme, now);
         let card = layout.lock_card(shift);
-        let card_bg = if self.theme == Theme::Oled {
-            Color::rgba(10, 11, 16, 250)
-        } else {
-            Color::rgba(24, 19, 38, 242)
-        };
-        frame.rounded(card, 18, card_bg);
+        frame.rounded(card, 18, p.lock_card);
 
         let (time_str, date_str) = self.lock.format_now();
         let card_cx = card.x + card.width as i32 / 2;
-        frame.text_centered(card_cx, card.y + 62, 42.0, fg, &time_str);
-        frame.text_centered(card_cx, card.y + 88, 14.0, muted, &date_str);
+        frame.text_centered(card_cx, card.y + 62, 42.0, p.fg, &time_str);
+        frame.text_centered(card_cx, card.y + 88, 14.0, p.muted, &date_str);
 
         let user_line = format!("Экран заблокирован · {}", self.lock.user_label());
         frame.text_clipped(
@@ -898,13 +871,13 @@ impl Scene {
             card.y + 122,
             card.width as i32 - 56,
             14.0,
-            accent,
+            p.accent,
             &user_line,
         );
 
         // Passcode input field or quick-unlock hint
         let input_box = Rect::new(card.x + 28, card.y + 138, card.width - 56, 36);
-        frame.rounded(input_box, 9, Color::rgba(42, 34, 62, 220));
+        frame.rounded(input_box, 9, p.surface_elevated);
         if self.lock.requires_passcode() {
             let dots = if self.lock.input_len() == 0 {
                 "Введите код доступа...".to_owned()
@@ -912,9 +885,9 @@ impl Scene {
                 "•".repeat(self.lock.input_len().min(28))
             };
             let color = if self.lock.input_len() == 0 {
-                muted
+                p.muted
             } else {
-                fg
+                p.fg
             };
             frame.text_clipped(
                 input_box.x + 12,
@@ -930,7 +903,7 @@ impl Scene {
                 input_box.y + 23,
                 input_box.width as i32 - 24,
                 13.0,
-                muted,
+                p.muted,
                 "Нажмите Enter для разблокировки",
             );
         }
@@ -941,7 +914,7 @@ impl Scene {
                 card.y + 194,
                 card.width as i32 - 56,
                 12.5,
-                hex(0xff7b9c),
+                p.danger_soft,
                 status,
             );
         } else if !self.notifications.is_empty() {
@@ -951,7 +924,7 @@ impl Scene {
                 card.y + 194,
                 card.width as i32 - 56,
                 12.5,
-                muted,
+                p.muted,
                 &badge,
             );
         }
@@ -963,28 +936,27 @@ impl Scene {
             } else {
                 56
             },
-            ..accent
+            ..p.accent
         };
         frame.rounded(btn, 10, btn_color);
         frame.text_centered(
             btn.x + btn.width as i32 / 2,
             btn.y + 27,
             15.0,
-            fg,
+            p.fg,
             "Разблокировать",
         );
     }
 
     fn draw_oled_blank(&self, frame: &mut Frame<'_>, layout: Layout, now: Instant) {
+        let p = Theme::Oled.palette();
         let shift = self.lock.oled_shift(Theme::Oled, now);
         let (time_str, date_str) = self.lock.format_now();
         let cx = layout.width / 2 + shift.0;
         let cy = layout.height / 2 + shift.1;
         // Very dim text to prevent OLED pixel wear while still showing lock state.
-        let dim_fg = hex(0x525866);
-        let dim_sub = hex(0x323742);
-        frame.text_centered(cx, cy, 42.0, dim_fg, &time_str);
-        frame.text_centered(cx, cy + 28, 14.0, dim_sub, &date_str);
+        frame.text_centered(cx, cy, 42.0, p.oled_dim_fg, &time_str);
+        frame.text_centered(cx, cy + 28, 14.0, p.oled_dim_sub, &date_str);
     }
 }
 
@@ -1295,5 +1267,37 @@ mod tests {
         let black_count = pixels.iter().filter(|&&p| p == 0).count();
         // >98% of pixels should be pure black #000000 for OLED burn-in protection.
         assert!(black_count * 100 / pixels.len() >= 98);
+    }
+
+    #[test]
+    fn tick_picks_up_external_theme_file_changes() {
+        let t0 = Instant::now();
+        let Some(mut scene) = test_scene(Theme::Amaterasu, t0) else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!(
+            "amede-live-theme-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "Amaterasu\n").unwrap();
+        scene.theme_file = Some(path.clone());
+        scene.last_theme_file_value = Some(Theme::Amaterasu);
+
+        // No change on disk yet -> theme stays Amaterasu.
+        let t1 = t0 + SPOOL_POLL_INTERVAL + Duration::from_millis(50);
+        let _ = scene.tick(t1);
+        assert_eq!(scene.theme, Theme::Amaterasu);
+
+        // Simulate `ame-theme sakura` writing the persisted theme file.
+        std::fs::write(&path, "Sakura\n").unwrap();
+        let t2 = t1 + SPOOL_POLL_INTERVAL + Duration::from_millis(50);
+        assert!(scene.tick(t2));
+        assert_eq!(scene.theme, Theme::Sakura);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

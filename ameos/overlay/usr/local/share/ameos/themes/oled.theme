@@ -1,0 +1,84 @@
+# AmeOS theme definition: OLED
+# SPDX-License-Identifier: BSD-2-Clause
+
+# Metadata
+id=oled
+name=OLED
+oled_protection=true
+
+# Core UI palette (#RRGGBB or #RRGGBBAA)
+bg=#000000
+surface=#040508eb
+surface_alt=#080a0ff0
+surface_hover=#12151ef5
+surface_elevated=#141822e0
+icon_bg=#141822ff
+logo_inner=#0c0e14ff
+border=#c5cfdd2e
+fg=#eef2f8
+muted=#9aa4b4
+accent=#c5cfdd
+accent_soft=#c5cfdd30
+
+# Semantic states
+ok=#7fd4a8
+warn=#ebd08d
+danger=#ff6b8b
+danger_soft=#f094a8
+danger_text=#ffc0ce
+
+# Lock screen & OLED dim tokens
+lock_veil=#000000f4
+lock_card=#0a0b10fa
+oled_dim_fg=#525866
+oled_dim_sub=#323742
+
+# Typography & spacing
+font_sans=DejaVu Sans
+font_mono=DejaVu Sans Mono
+font_size_ui=14
+font_size_mono=11
+radius_panel=14
+radius_card=12
+radius_control=8
+spacing_unit=8
+
+# Procedural wallpaper palette
+wallpaper_sky=#000000
+wallpaper_horizon=#151820
+wallpaper_sun=#676d82
+wallpaper_ridge_1=#11131c
+wallpaper_ridge_2=#0b0d14
+wallpaper_ridge_3=#06070b
+wallpaper_ridge_4=#000000
+
+# Terminal (foot) palette
+term_alpha=1.00
+term_bg=#000000
+term_fg=#e8edf5
+term_cursor_fg=#000000
+term_cursor_bg=#c5cfdd
+term_selection_fg=#ffffff
+term_selection_bg=#232938
+term_regular0=#10131a
+term_regular1=#f2748b
+term_regular2=#7fd4a8
+term_regular3=#ebd08d
+term_regular4=#8faee8
+term_regular5=#c5a3e8
+term_regular6=#7bc7d4
+term_regular7=#d4dce8
+term_bright0=#4c5363
+term_bright1=#ff94a8
+term_bright2=#a2e6c2
+term_bright3=#f5e0ad
+term_bright4=#aec7f5
+term_bright5=#d8bff2
+term_bright6=#9ddce6
+term_bright7=#ffffff
+
+# Wayfire compositor integration
+wf_bg_color=#000000ff
+wf_active_color=#c5cfddff
+wf_inactive_color=#1a1f2bff
+wf_border_size=1

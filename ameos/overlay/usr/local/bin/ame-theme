@@ -1,0 +1,401 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Select an AmeDE theme and synchronize foot and Wayfire.
+#
+# Usage:
+#   ame-theme [current | list | show [NAME] | set NAME | sync]
+#   ame-theme amaterasu | sakura | oled
+#
+# Options (before or after the command):
+#   --themes-dir DIR       Override AMEOS_THEMES_DIR
+#   --wayfire-default PATH Override AMEOS_WAYFIRE_DEFAULT
+#   -h, --help             Show this help
+set -eu
+export LC_ALL=C
+
+fail() { printf 'ame-theme: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '3,/^set -eu/{ /^set -eu/d; s/^# \{0,1\}//; p; }' "$0"
+}
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+themes_dir=${AMEOS_THEMES_DIR:-}
+wayfire_default=${AMEOS_WAYFIRE_DEFAULT:-/etc/xdg/wayfire/wayfire-amede.ini}
+command=current
+requested=
+argc=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --themes-dir|--wayfire-default)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing value for $1"
+        case "$1" in
+        --themes-dir) themes_dir=$2 ;;
+        --wayfire-default) wayfire_default=$2 ;;
+        esac
+        shift 2
+        ;;
+    -h|--help) usage; exit 0 ;;
+    -*) fail "unknown option: $1" ;;
+    *)
+        [ -n "$1" ] || fail 'empty argument'
+        case "$argc" in
+        0) command=$1 ;;
+        1) requested=$1 ;;
+        *) fail 'too many arguments (see --help)' ;;
+        esac
+        argc=$((argc + 1))
+        shift
+        ;;
+    esac
+done
+
+case "$command" in
+current|list|sync) [ -z "$requested" ] || fail "$command takes no arguments" ;;
+show) ;;
+set) [ -n "$requested" ] || fail 'set requires a theme name' ;;
+*)
+    [ -z "$requested" ] || fail "unknown command: $command"
+    case "$(lower "$command")" in
+    amaterasu|sakura|oled) requested=$command; command=set ;;
+    *) fail "unknown theme: $command" ;;
+    esac
+    ;;
+esac
+
+if [ -z "$themes_dir" ]; then
+    script_dir=$(dirname "$0")
+    themes_dir=/usr/local/share/ameos/themes
+    if [ ! -f "$themes_dir/amaterasu.theme" ]; then
+        themes_dir=$script_dir/../themes
+        [ -d "$themes_dir" ] || themes_dir=$script_dir/../../../../themes
+    fi
+fi
+[ -d "$themes_dir" ] || fail "themes directory not found: $themes_dir"
+config=${XDG_CONFIG_HOME:-${HOME:?set XDG_CONFIG_HOME or HOME}/.config}
+config=${config%/}
+saved=$config/amede/theme
+foot=$config/foot
+wayfire=$config/wayfire
+
+# Only return IDs safe to split on whitespace and use as filenames.
+theme_ids() {
+    for file in "$themes_dir"/*.theme; do
+        [ -f "$file" ] || continue
+        base=${file##*/}
+        base=${base%.theme}
+        case "$base" in ''|*[!a-z0-9_-]*) continue ;; esac
+        printf '%s\n' "$base"
+    done
+}
+
+# Display names are data, never paths.
+resolve_theme() {
+    case "$1" in ''|*/*|*\\*|*[[:cntrl:]]*) return 1 ;; esac
+    wanted=$(lower "$1")
+    case "$wanted" in
+    *[!a-z0-9_-]*) ;;
+    *)
+        if [ -f "$themes_dir/$wanted.theme" ]; then
+            id=$wanted
+            return 0
+        fi
+        ;;
+    esac
+    for candidate in $(theme_ids); do
+        while IFS= read -r line || [ -n "$line" ]; do
+            line=${line#"${line%%[![:blank:]]*}"}
+            case "$line" in
+            name=*)
+                if [ "$(lower "${line#*=}")" = "$wanted" ]; then
+                    id=$candidate
+                    return 0
+                fi
+                break
+                ;;
+            esac
+        done < "$themes_dir/$candidate.theme"
+    done
+    return 1
+}
+
+newline='
+'
+load_theme() {
+    file=$themes_dir/$id.theme
+    [ -f "$file" ] || fail "unknown theme: $id"
+    # Some shells silently discard NUL bytes in read.
+    tr -d '\000' < "$file" | cmp -s - "$file" || fail "invalid theme file: $file"
+
+    # The required keys also define the complete set of accepted tokens.
+    set -- id name oled_protection bg surface surface_alt surface_hover surface_elevated \
+        icon_bg logo_inner border fg muted accent accent_soft ok warn danger danger_soft \
+        danger_text lock_veil lock_card oled_dim_fg oled_dim_sub font_sans font_mono \
+        font_size_ui font_size_mono radius_panel radius_card radius_control spacing_unit \
+        wallpaper_sky wallpaper_horizon wallpaper_sun wallpaper_ridge_1 wallpaper_ridge_2 \
+        wallpaper_ridge_3 wallpaper_ridge_4 term_alpha term_bg term_fg term_cursor_fg \
+        term_cursor_bg term_selection_fg term_selection_bg wf_bg_color wf_active_color \
+        wf_inactive_color wf_border_size
+    for i in 0 1 2 3 4 5 6 7; do
+        set -- "$@" "term_regular$i" "term_bright$i"
+    done
+    required=" $* "
+    seen=' '
+    tokens=$newline
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line#"${line%%[![:blank:]]*}"}
+        case "$line" in
+        ''|'#'*) continue ;;
+        *=*) key=${line%%=*}; value=${line#*=} ;;
+        *) fail "$file: expected key=value" ;;
+        esac
+        case "$key" in ''|*[!a-z0-9_]*) fail "$file: invalid key" ;; esac
+        case "$required" in *" $key "*) ;; *) fail "$file: unknown key $key" ;; esac
+        case "$seen" in *" $key "*) fail "$file: duplicate $key" ;; esac
+        seen="$seen$key "
+        case "$value" in ''|*[[:cntrl:]]*) fail "$file: invalid $key" ;; esac
+        case "$key" in
+        id)
+            case "$value" in *[!a-z0-9_-]*) fail "$file: invalid id" ;; esac
+            [ "$value" = "$id" ] || fail "$file: id does not match filename"
+            ;;
+        name) name=$value ;;
+        font_sans|font_mono) ;;
+        oled_protection)
+            case "$value" in true|false) ;; *) fail "$file: invalid $key" ;; esac
+            ;;
+        term_alpha)
+            case "$value" in *[!0-9.]*|.*|*.|*.*.*) fail "$file: invalid $key" ;; esac
+            ;;
+        font_size_*|radius_*|spacing_unit|wf_border_size)
+            case "$value" in *[!0-9]*) fail "$file: invalid $key" ;; esac
+            ;;
+        *)
+            case "$value" in
+            '#'??????|'#'????????) ;;
+            *) fail "$file: invalid color length for $key" ;;
+            esac
+            case "${value#\#}" in *[!0-9a-fA-F]*) fail "$file: invalid hex for $key" ;; esac
+            ;;
+        esac
+        tokens=$tokens$line$newline
+    done < "$file"
+    for key do
+        case "$seen" in *" $key "*) ;; *) fail "$file: missing $key" ;; esac
+    done
+}
+
+# Read only the validated snapshot, even if the source changes during sync.
+get_token() {
+    rest=${tokens#*"$newline$1="}
+    value=${rest%%"$newline"*}
+}
+
+header() {
+    printf '# Generated automatically by AmeOS theme sync — do not edit manually.\n'
+    printf '# Theme: %s (%s)\n\n' "$name" "$id"
+}
+
+render_foot() {
+    header
+    printf '%s' "${tokens#"$newline"}" | awk '
+        { t[substr($0, 1, index($0, "=") - 1)] = substr($0, index($0, "=") + 1) }
+        function rgb(key) { return tolower(substr(t["term_" key], 2, 6)) }
+        END {
+            print "[main]"
+            print "font=" t["font_mono"] ":size=" t["font_size_mono"]
+            print "initial-color-theme=dark\n\n[colors-dark]"
+            print "alpha=" t["term_alpha"]
+            print "background=" rgb("bg")
+            print "foreground=" rgb("fg")
+            print "cursor=" rgb("cursor_fg") " " rgb("cursor_bg")
+            print "selection-foreground=" rgb("selection_fg")
+            print "selection-background=" rgb("selection_bg")
+            for (i = 0; i < 8; i++) print "regular" i "=" rgb("regular" i)
+            for (i = 0; i < 8; i++) print "bright" i "=" rgb("bright" i)
+        }'
+}
+
+render_bootstrap() {
+    printf '# AmeOS default foot configuration.\n'
+    printf '# Customize freely; keep the include line for automatic AmeDE theme sync.\n\n'
+    printf '[main]\ninclude=%s/ameos-theme.ini\n' "$foot"
+}
+
+rgba() {
+    hex=${1#\#}
+    [ "${#hex}" -eq 8 ] || hex=${hex}ff
+    sep=
+    while [ -n "$hex" ]; do
+        tail=${hex#??}
+        v=0x${hex%"$tail"}
+        scaled=$(( (v * 1000 + 127) / 255 ))
+        printf '%s%d.%03d' "$sep" "$((scaled / 1000))" "$((scaled % 1000))"
+        sep=' '
+        hex=$tail
+    done
+}
+
+render_wayfire() {
+    header
+    printf '[core]\nbackground_color = %s\n\n' "$background"
+    printf '[decoration]\nactive_color = %s\ninactive_color = %s\nborder_size = %s\n' \
+        "$active" "$inactive" "$border"
+}
+
+update_wayfire() {
+    awk -v bg="$background" -v active="$active" -v inactive="$inactive" -v border="$border" '
+        BEGIN {
+            value["background_color"] = bg
+            value["active_color"] = active
+            value["inactive_color"] = inactive
+            value["border_size"] = border
+        }
+        function emit(key, suffix) {
+            print key " = " value[key] suffix
+            written[key] = 1
+        }
+        function finish() {
+            if (section == "core" && !written["background_color"]) emit("background_color")
+            if (section == "decoration") {
+                if (!written["active_color"]) emit("active_color")
+                if (!written["inactive_color"]) emit("inactive_color")
+                if (!written["border_size"]) emit("border_size")
+            }
+        }
+        # Delay blank lines so missing keys go before the section separator.
+        /^[[:space:]]*$/ { blanks = blanks $0 "\n"; next }
+        {
+            if (match($0, /^[[:blank:]]*\[[^]]+\]/)) {
+                finish()
+                section = substr($0, 1, RLENGTH - 1)
+                sub(/^[[:blank:]]*\[/, "", section)
+                found[section] = 1
+            }
+            printf "%s", blanks
+            blanks = ""
+            key = $0
+            sub(/=.*/, "", key)
+            gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", key)
+            if (index($0, "=") && (key in value) && !written[key] &&
+                section == (key == "background_color" ? "core" : "decoration")) {
+                suffix = match($0, /[[:blank:]]+[#;].*$/) ? substr($0, RSTART) : ""
+                emit(key, suffix)
+            } else print
+        }
+        END {
+            finish()
+            printf "%s", blanks
+            if (!found["core"]) {
+                if (NR && !length(blanks)) print ""
+                print "[core]"
+                emit("background_color")
+            }
+            if (!found["decoration"]) {
+                if (!found["core"] || (NR && !length(blanks))) print ""
+                print "[decoration]\ntitle_height = 0"
+                emit("active_color")
+                emit("inactive_color")
+                emit("border_size")
+            }
+        }' < "$1"
+}
+
+tmp=
+cleanup() { if [ -n "$tmp" ]; then rm -f "$tmp"; fi; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+write_file() {
+    dest=$1
+    shift
+    [ ! -d "$dest" ] || fail "expected a file: $dest"
+    tmp=$(mktemp "${dest%/*}/.ame-theme.XXXXXX")
+    "$@" > "$tmp"
+    if [ "$dest" = "$foot/foot.ini" ]; then
+        # Atomic create-only publication, even if a user file appeared meanwhile.
+        ln "$tmp" "$dest" 2>/dev/null || [ -e "$dest" ] || fail "cannot create $dest"
+        rm -f "$tmp"
+    else
+        mv -f "$tmp" "$dest"
+    fi
+    tmp=
+}
+
+sync_wayfire() {
+    target=${WAYFIRE_CONFIG_FILE:-}
+    if [ -f "$target" ] && [ "$target" != "$wayfire_default" ] && [ ! "$target" -ef "$wayfire_default" ]; then
+        case "$target" in /*) ;; *) target=./$target ;; esac
+    elif [ -f "$wayfire/wayfire.ini" ]; then
+        target=$wayfire/wayfire.ini
+    elif [ -f "$wayfire/wayfire-amede.ini" ] && [ ! "$wayfire/wayfire-amede.ini" -ef "$wayfire_default" ]; then
+        target=$wayfire/wayfire-amede.ini
+    elif [ -f "$wayfire_default" ]; then
+        write_file "$wayfire/wayfire.ini" update_wayfire "$wayfire_default"
+        return 0
+    else
+        return 0
+    fi
+    if [ "$target" -ef "$wayfire_default" ] || [ ! -w "$target" ] || [ ! -w "${target%/*}/" ]; then
+        printf 'ame-theme: warning: skipping protected Wayfire config: %s\n' "$target" >&2
+        return 0
+    fi
+    write_file "$target" update_wayfire "$target"
+}
+
+if [ -n "$requested" ]; then
+    resolve_theme "$requested" || fail "unknown theme: $requested"
+else
+    current=
+    if [ -f "$saved" ] && [ -r "$saved" ]; then
+        current=$(cat "$saved")
+    fi
+    resolve_theme "$current" || id=amaterasu
+fi
+
+if [ "$command" = list ]; then
+    current=$id
+    for id in $(theme_ids | sort); do
+        load_theme
+        mark=' '
+        [ "$id" != "$current" ] || mark='*'
+        printf '%s %s (%s)\n' "$mark" "$id" "$name"
+    done
+    exit 0
+fi
+
+load_theme
+case "$command" in
+current) printf '%s (%s)\n' "$id" "$name" ;;
+show)
+    for key in id name oled_protection bg surface fg accent term_bg term_fg term_alpha \
+        wf_active_color wf_border_size; do
+        get_token "$key"
+        printf '%s=%s\n' "$key" "$value"
+    done
+    ;;
+set|sync)
+    get_token wf_bg_color
+    background=$(rgba "$value")
+    get_token wf_active_color
+    active=$(rgba "$value")
+    get_token wf_inactive_color
+    inactive=$(rgba "$value")
+    get_token wf_border_size
+    border=$value
+    mkdir -p "$foot" "$wayfire" "$config/amede"
+    write_file "$foot/ameos-theme.ini" render_foot
+    case "$foot" in
+    *[[:cntrl:]]*) ;;
+    *)
+        if [ ! -e "$foot/foot.ini" ] && [ ! -L "$foot/foot.ini" ]; then
+            write_file "$foot/foot.ini" render_bootstrap
+        fi
+        ;;
+    esac
+    write_file "$wayfire/ameos-theme.ini" render_wayfire
+    sync_wayfire
+    write_file "$saved" printf '%s\n' "$name"
+    ;;
+esac

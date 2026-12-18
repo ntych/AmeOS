@@ -119,10 +119,11 @@ impl Desktop {
             Some(Action::Theme(theme)) => {
                 self.scene.close_popups();
                 self.scene.theme = theme;
-                crate::config::save_theme(theme);
+                crate::config::save_and_sync_theme(theme);
+                self.scene.record_synced_theme(theme);
                 self.scene.notify(
                     "Тема",
-                    format!("Выбрана тема {}", theme.name()),
+                    format!("Выбрана тема {} (AmeDE, foot, Wayfire)", theme.name()),
                     Urgency::Low,
                     now,
                 );

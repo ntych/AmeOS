@@ -28,9 +28,12 @@ and filters desktop-only files based on the selected build profile.
 | `etc/rc.d/ame-loader` | All | `rc.d` service script for the interactive `ame-loader` boot menu |
 | `usr/local/sbin/ame-loader` | Built separately | **Not stored in git**: compile & install on FreeBSD via `sh ameos/scripts/build-loader.sh --destdir <root>` |
 | `etc/pkg/AmeOS.conf` | `WITH_PACKAGES=yes` only | Official FreeBSD `pkg` repository configuration for desktop profiles |
-| `etc/xdg/wayfire/wayfire-amede.ini` | `WITH_PACKAGES=yes` only | System default Wayfire configuration launching AmeDE |
+| `etc/xdg/foot/foot.ini` | `WITH_PACKAGES=yes` only | System default `foot` terminal configuration (Amaterasu palette) |
+| `etc/xdg/wayfire/wayfire-amede.ini` | `WITH_PACKAGES=yes` only | System default Wayfire configuration launching AmeDE (with themed decorations) |
 | `usr/local/bin/amede-session` | `WITH_PACKAGES=yes` only | Wayfire/AmeDE Wayland session launcher (kept identical to `ameos/desktop/session/amede-session`) |
 | `usr/local/bin/ame-notify` | `WITH_PACKAGES=yes` only | Atomic CLI notifier for AmeDE's `amede-notify.d/` drop-in spool (kept identical to `ameos/scripts/ame-notify`) |
+| `usr/local/bin/ame-theme` | `WITH_PACKAGES=yes` only | Theme switcher and `AmeDE`/`foot`/`Wayfire` synchronizer (kept identical to `ameos/scripts/ame-theme`) |
+| `usr/local/share/ameos/themes/*.theme` | `WITH_PACKAGES=yes` only | Unified AmeOS theme token files (`amaterasu`, `sakura`, `oled`, kept identical to `ameos/themes/*.theme`) |
 | `usr/local/share/wayland-sessions/amede.desktop` | `WITH_PACKAGES=yes` only | XDG Wayland session entry for display managers |
 
 ## Applying the overlay
