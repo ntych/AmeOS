@@ -4,6 +4,7 @@ mod lock;
 mod notifications;
 mod scene;
 mod status;
+mod theme;
 mod wallpaper;
 #[cfg(feature = "window")]
 mod window;
@@ -28,12 +29,14 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let mut theme = config::load_theme().unwrap_or(Theme::Amaterasu);
+    let mut explicit_theme = false;
     let mut preview = None;
     let mut preview_notify = false;
     let mut preview_locked = false;
     let mut preview_power = false;
     let mut set_passcode = false;
     let mut clear_passcode = false;
+    let mut sync_theme = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -41,6 +44,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let value = args.next().ok_or("--theme requires a name")?;
                 theme = Theme::parse(value.to_str().unwrap_or_default())
                     .ok_or("expected amaterasu, sakura or oled")?;
+                explicit_theme = true;
             }
             Some("--preview") => {
                 preview = Some(PathBuf::from(
@@ -52,9 +56,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some("--preview-power") => preview_power = true,
             Some("--set-passcode") => set_passcode = true,
             Some("--clear-passcode") => clear_passcode = true,
+            Some("--sync-theme") => sync_theme = true,
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: amede [--theme amaterasu|sakura|oled] [--preview PATH.png] [--preview-notify] [--preview-locked] [--preview-power]\n       amede --set-passcode | --clear-passcode"
+                    "Usage: amede [--theme amaterasu|sakura|oled] [--preview PATH.png] [--preview-notify] [--preview-locked] [--preview-power]\n       amede [--theme amaterasu|sakura|oled] --sync-theme\n       amede --set-passcode | --clear-passcode"
                 );
                 return Ok(());
             }
@@ -64,11 +69,29 @@ fn run() -> Result<(), Box<dyn Error>> {
     if set_passcode && clear_passcode {
         return Err("--set-passcode and --clear-passcode are mutually exclusive".into());
     }
+    if sync_theme
+        && (set_passcode
+            || clear_passcode
+            || preview.is_some()
+            || preview_notify
+            || preview_locked
+            || preview_power)
+    {
+        return Err("--sync-theme cannot be combined with passcode or preview flags".into());
+    }
     if set_passcode {
         return run_set_passcode();
     }
     if clear_passcode {
         return run_clear_passcode();
+    }
+    if sync_theme {
+        config::sync_theme(theme)?;
+        println!(
+            "AmeDE: тема {} синхронизирована (AmeDE, foot, Wayfire)",
+            theme.name()
+        );
+        return Ok(());
     }
 
     let mut scene = Scene::new(theme)?;
@@ -100,9 +123,17 @@ fn run() -> Result<(), Box<dyn Error>> {
         return save_preview(&mut scene, &path, now);
     }
     #[cfg(feature = "window")]
-    return window::run(scene);
+    {
+        if !explicit_theme && config::save_and_sync_theme(scene.theme) {
+            scene.record_synced_theme(scene.theme);
+        }
+        window::run(scene)
+    }
     #[cfg(not(feature = "window"))]
-    Err("this build requires --preview PATH.png".into())
+    {
+        let _ = explicit_theme;
+        Err("this build requires --preview PATH.png".into())
+    }
 }
 
 fn run_set_passcode() -> Result<(), Box<dyn Error>> {

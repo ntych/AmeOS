@@ -1,0 +1,84 @@
+# AmeOS theme definition: Amaterasu (default)
+# SPDX-License-Identifier: BSD-2-Clause
+
+# Metadata
+id=amaterasu
+name=Amaterasu
+oled_protection=false
+
+# Core UI palette (#RRGGBB or #RRGGBBAA)
+bg=#100f23
+surface=#120e1ce0
+surface_alt=#161122ec
+surface_hover=#221b32f4
+surface_elevated=#2a223edc
+icon_bg=#382b4cff
+logo_inner=#272036ff
+border=#bea5ff3d
+fg=#f8f4ff
+muted=#c7bed5
+accent=#bea5ff
+accent_soft=#bea5ff35
+
+# Semantic states
+ok=#8ce0b3
+warn=#ffd48a
+danger=#ff6b8b
+danger_soft=#ff9bb0
+danger_text=#ffb1c8
+
+# Lock screen & OLED dim tokens
+lock_veil=#0a0812da
+lock_card=#181326f2
+oled_dim_fg=#525866
+oled_dim_sub=#323742
+
+# Typography & spacing
+font_sans=DejaVu Sans
+font_mono=DejaVu Sans Mono
+font_size_ui=14
+font_size_mono=11
+radius_panel=14
+radius_card=12
+radius_control=8
+spacing_unit=8
+
+# Procedural wallpaper palette
+wallpaper_sky=#100f23
+wallpaper_horizon=#56366d
+wallpaper_sun=#f9c9b9
+wallpaper_ridge_1=#50386c
+wallpaper_ridge_2=#2f254b
+wallpaper_ridge_3=#1d1b35
+wallpaper_ridge_4=#121425
+
+# Terminal (foot) palette
+term_alpha=0.94
+term_bg=#120f22
+term_fg=#f5f0ff
+term_cursor_fg=#120f22
+term_cursor_bg=#bea5ff
+term_selection_fg=#f8f4ff
+term_selection_bg=#3a2c5a
+term_regular0=#1b1630
+term_regular1=#ff6b8b
+term_regular2=#8ce0b3
+term_regular3=#f9c98a
+term_regular4=#9b8cff
+term_regular5=#d89cff
+term_regular6=#7ed6df
+term_regular7=#e6dff5
+term_bright0=#5e5478
+term_bright1=#ff8fa8
+term_bright2=#a8f0c8
+term_bright3=#ffe0a8
+term_bright4=#bea5ff
+term_bright5=#eabaff
+term_bright6=#a2e8f0
+term_bright7=#ffffff
+
+# Wayfire compositor integration
+wf_bg_color=#100f23ff
+wf_active_color=#bea5ffff
+wf_inactive_color=#382b4cff
+wf_border_size=2

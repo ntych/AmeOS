@@ -100,11 +100,17 @@ cargo run --locked --release -p amede --no-default-features -- \
   --theme oled --preview locked.png --preview-notify --preview-locked
 ```
 
-Выбор темы сохраняется в `$XDG_CONFIG_HOME/amede/theme` (по умолчанию
-`~/.config/amede/theme`) и восстанавливается при следующем запуске. Если файл
-отсутствует или содержит неизвестное имя, используется `Amaterasu`. Аргумент
-`--theme` явно переопределяет загруженную тему; автозапуск Wayfire его не передаёт.
-Включение AmeDE в установочный образ пока остаётся задачей дорожной карты.
+Выбор темы загружается из канонических токенов [ameos/themes/](../themes/README.md)
+(`amaterasu.theme`, `sakura.theme`, `oled.theme`), сохраняется в
+`$XDG_CONFIG_HOME/amede/theme` (по умолчанию `~/.config/amede/theme`) и
+автоматически синхронизируется с терминалом `foot`
+(`~/.config/foot/ameos-theme.ini`) и композитором `Wayfire`
+(`~/.config/wayfire/ameos-theme.ini` и цветовые ключи `wayfire.ini`).
+Изменение темы снаружи через `ame-theme <name>` или `amede --theme <name> --sync-theme`
+подхватывается запущенным `AmeDE` в течение 1 с. Если файл отсутствует или
+содержит неизвестное имя, используется `Amaterasu`. Аргумент `--theme` явно
+переопределяет загруженную тему для текущего запуска; автозапуск Wayfire его не
+передаёт.
 
 На FreeBSD 15.0-RELEASE/amd64 в Xvfb проверены отрисовка окна,
 переключение тем мышью и клавиатурой, меню и запуск `xterm`.

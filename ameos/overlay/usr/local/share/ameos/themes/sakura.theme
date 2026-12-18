@@ -1,0 +1,84 @@
+# AmeOS theme definition: Sakura
+# SPDX-License-Identifier: BSD-2-Clause
+
+# Metadata
+id=sakura
+name=Sakura
+oled_protection=false
+
+# Core UI palette (#RRGGBB or #RRGGBBAA)
+bg=#211328
+surface=#211326e0
+surface_alt=#29172fec
+surface_hover=#3a2142f4
+surface_elevated=#44284ddc
+icon_bg=#4d2c48ff
+logo_inner=#361f38ff
+border=#ffb1c840
+fg=#fff5f8
+muted=#d9c0cd
+accent=#ffb1c8
+accent_soft=#ffb1c835
+
+# Semantic states
+ok=#94e2b8
+warn=#ffd99b
+danger=#ff6b8b
+danger_soft=#ffa3b8
+danger_text=#ffd1dc
+
+# Lock screen & OLED dim tokens
+lock_veil=#170c1bda
+lock_card=#29172ff2
+oled_dim_fg=#525866
+oled_dim_sub=#323742
+
+# Typography & spacing
+font_sans=DejaVu Sans
+font_mono=DejaVu Sans Mono
+font_size_ui=14
+font_size_mono=11
+radius_panel=14
+radius_card=12
+radius_control=8
+spacing_unit=8
+
+# Procedural wallpaper palette
+wallpaper_sky=#211328
+wallpaper_horizon=#824965
+wallpaper_sun=#ffd9bb
+wallpaper_ridge_1=#744660
+wallpaper_ridge_2=#56344f
+wallpaper_ridge_3=#36233d
+wallpaper_ridge_4=#211728
+
+# Terminal (foot) palette
+term_alpha=0.94
+term_bg=#1d1122
+term_fg=#fff3f7
+term_cursor_fg=#1d1122
+term_cursor_bg=#ffb1c8
+term_selection_fg=#fff5f8
+term_selection_bg=#572f4d
+term_regular0=#2c1a33
+term_regular1=#ff6b8b
+term_regular2=#94e2b8
+term_regular3=#ffd099
+term_regular4=#c39eff
+term_regular5=#ff9ec4
+term_regular6=#8ad9e0
+term_regular7=#f5e3ec
+term_bright0=#70546c
+term_bright1=#ff94ac
+term_bright2=#b4f2cf
+term_bright3=#ffe3ba
+term_bright4=#d8bdff
+term_bright5=#ffb8d4
+term_bright6=#ade8ed
+term_bright7=#ffffff
+
+# Wayfire compositor integration
+wf_bg_color=#211328ff
+wf_active_color=#ffb1c8ff
+wf_inactive_color=#4d2c48ff
+wf_border_size=2

@@ -44,6 +44,8 @@ jobs:
         run: node ameos/tests/desktop-packages.test.mjs
       - name: Check ame-notify CLI and overlay parity
         run: node ameos/tests/ame-notify.test.mjs
+      - name: Check ame-theme CLI, themes, and overlay parity
+        run: node ameos/tests/ame-theme.test.mjs
       - name: Check ame-loader rc.d script syntax
         run: sh -n ameos/overlay/etc/rc.d/ame-loader
       - name: Check ame-loader build script
