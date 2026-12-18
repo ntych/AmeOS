@@ -59,12 +59,56 @@ be_available() {
     command -v "$bectl_bin" >/dev/null 2>&1 && "$bectl_bin" check >/dev/null 2>&1
 }
 
+pkg_ready() {
+    command -v "$pkg_bin" >/dev/null 2>&1 && "$pkg_bin" -N >/dev/null 2>&1
+}
+
 run_be() {
     command -v "$be_bin" >/dev/null 2>&1 || fail "ame-be not found ($be_bin)"
     if [ "$dry_run" = yes ]; then
         set -- "$@" --dry-run
     fi
     "$be_bin" "$@"
+}
+
+latest_pre_update_be() {
+    command -v "$bectl_bin" >/dev/null 2>&1 || fail "bectl not found ($bectl_bin)"
+    be_list=$("$bectl_bin" list -H -C creation)
+    chosen=$(printf '%s\n' "$be_list" | awk -F '\t' -v pfx="$prefix" '
+        NF >= 2 {
+            if (index($1, pfx) != 1) next
+            if (index($2, "N") || index($2, "R") || index($2, "T")) next
+            print $1
+            exit
+        }')
+    [ -n "$chosen" ] || fail "no inactive ${prefix}* boot environment available for rollback (specify BE_NAME explicitly)"
+    validate_be_name "$chosen"
+    printf '%s\n' "$chosen"
+}
+
+preview_projected_prune() {
+    keep_n=$1
+    planned=$2
+    command -v "$bectl_bin" >/dev/null 2>&1 || fail "bectl not found ($bectl_bin)"
+    be_list=$("$bectl_bin" list -H -C creation)
+    victims=$(printf '%s\n' "$be_list" | awk -F '\t' -v pfx="$prefix" -v keep="$keep_n" -v planned="$planned" '
+        BEGIN { count = (index(planned, pfx) == 1 ? 1 : 0) }
+        NF >= 2 {
+            if (index($1, pfx) != 1) next
+            count++
+            if (count <= keep) next
+            if (index($2, "N") || index($2, "R") || index($2, "T")) next
+            print $1
+        }')
+    if [ -z "$victims" ]; then
+        printf 'ame-be: nothing to prune\n'
+        return 0
+    fi
+    printf '%s\n' "$victims" | while IFS= read -r victim; do
+        [ -n "$victim" ] || continue
+        validate_be_name "$victim"
+        printf 'ame-be: would destroy: %s destroy %s\n' "$bectl_bin" "$victim"
+    done
 }
 
 verify_release() {
@@ -133,12 +177,12 @@ status|check)
     else
         printf 'boot_env=unavailable\n'
     fi
-    if command -v "$pkg_bin" >/dev/null 2>&1; then
+    if pkg_ready; then
         "$pkg_bin" upgrade -n
     elif [ "$command" = status ]; then
         printf 'pkg=missing\n'
     else
-        fail "pkg not found ($pkg_bin)"
+        fail "pkg is not installed/bootstrapped ($pkg_bin)"
     fi
     ;;
 upgrade)
@@ -173,13 +217,15 @@ upgrade)
     if [ "$no_be" = yes ] && { [ -n "$be_name" ] || [ -n "$keep" ]; }; then
         fail '--no-be cannot be combined with --be-name or --keep-be'
     fi
-    command -v "$pkg_bin" >/dev/null 2>&1 || fail "pkg not found ($pkg_bin)"
+    pkg_ready || fail "pkg is not installed/bootstrapped ($pkg_bin)"
+    snapshot_planned=no
     if [ "$no_be" = no ]; then
         if be_available; then
             if [ -z "$be_name" ]; then
                 be_name="$prefix$(date -u +%Y%m%d-%H%M%S)"
             fi
             run_be snapshot "$be_name"
+            snapshot_planned=yes
             # Keep recovery instructions visible even if pkg or prune fails.
             if [ "$dry_run" = no ]; then
                 trap 'printf "To roll back on reboot, run: ame-update rollback %s\n" "$be_name"' EXIT
@@ -201,7 +247,12 @@ upgrade)
         "$pkg_bin" "$@"
     fi
     if [ -n "$keep" ]; then
-        run_be prune --keep "$keep" --prefix "$prefix"
+        if [ "$dry_run" = yes ] && [ "$snapshot_planned" = yes ] &&
+            case "$be_name" in "${prefix}"*) true ;; *) false ;; esac; then
+            preview_projected_prune "$keep" "$be_name"
+        else
+            run_be prune --keep "$keep" --prefix "$prefix"
+        fi
     fi
     ;;
 rollback)
@@ -220,10 +271,10 @@ rollback)
         esac
         shift
     done
-    set -- rollback
-    if [ -n "$be_name" ]; then
-        set -- "$@" "$be_name"
+    if [ -z "$be_name" ]; then
+        be_name=$(latest_pre_update_be)
     fi
+    set -- rollback "$be_name"
     if [ "$temp_boot" = yes ]; then
         set -- "$@" --temp
     fi

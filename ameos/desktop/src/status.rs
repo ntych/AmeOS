@@ -157,15 +157,21 @@ impl SystemStatus {
 
     #[cfg(any(target_os = "freebsd", test))]
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    fn readings_eq(&self, other: &Self) -> bool {
+        self.audio == other.audio
+            && self.brightness == other.brightness
+            && self.network == other.network
+            && self.battery == other.battery
+            && self.ac_online == other.ac_online
+            && self.memory == other.memory
+            && self.uptime_secs == other.uptime_secs
+            && self.os_name == other.os_name
+    }
+
+    #[cfg(any(target_os = "freebsd", test))]
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
     fn apply_probe(&mut self, fresh: Self) -> bool {
-        let changed = self.audio != fresh.audio
-            || self.brightness != fresh.brightness
-            || self.network != fresh.network
-            || self.battery != fresh.battery
-            || self.ac_online != fresh.ac_online
-            || self.memory != fresh.memory
-            || self.uptime_secs != fresh.uptime_secs
-            || self.os_name != fresh.os_name;
+        let changed = !self.readings_eq(&fresh);
         *self = fresh;
         changed
     }
@@ -649,9 +655,13 @@ mod freebsd {
             }
             return brightness().or(Some(target));
         }
-        let op = if delta_percent >= 0 { "incr" } else { "decr" };
+        // Never issue an unbounded relative decrease when the current level is
+        // unknown, because `backlight decr` clamps at 0% and can blank a laptop screen.
+        if delta_percent <= 0 {
+            return None;
+        }
         let step = delta_percent.unsigned_abs().to_string();
-        let (ok, _, _) = run_bounded("backlight", &[op, &step])?;
+        let (ok, _, _) = run_bounded("backlight", &["incr", &step])?;
         if !ok {
             return None;
         }
@@ -1030,15 +1040,7 @@ mod tests {
             let old = status.clone();
             let changed = status.refresh_if_due(time, delay);
             assert_eq!(status.refreshed_at, Some(time));
-            assert_eq!(
-                changed,
-                (old.audio, old.network, old.battery)
-                    != (
-                        status.audio.clone(),
-                        status.network.clone(),
-                        status.battery.clone()
-                    )
-            );
+            assert_eq!(changed, !old.readings_eq(&status));
         }
     }
 

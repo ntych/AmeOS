@@ -3,14 +3,20 @@ name: Build AmeOS FreeBSD Packages
 on:
   workflow_dispatch:
     inputs:
-      freebsd_release:
-        description: 'FreeBSD VM release (vmactions/freebsd-vm)'
+      build_target:
+        description: 'Build host (freebsd-16-self-hosted matches desktop-amd64 ABI; vm-* uses free GitHub ubuntu-latest VM)'
         required: true
-        default: '15.0'
+        default: 'vm-freebsd-15.0'
         type: choice
         options:
-          - '15.0'
-          - '14.2'
+          - 'vm-freebsd-15.0'
+          - 'vm-freebsd-14.2'
+          - 'freebsd-16-self-hosted'
+      self_hosted_runner:
+        description: 'Runner label when build_target=freebsd-16-self-hosted (e.g. self-hosted)'
+        required: false
+        default: 'self-hosted'
+        type: string
       pkg_version:
         description: 'Optional FreeBSD pkg version override (no dashes; empty uses profile default)'
         required: false
@@ -26,8 +32,9 @@ permissions:
   contents: read
 
 jobs:
-  build-freebsd-pkgs:
-    name: Build FreeBSD binaries, overlay & .pkg repo (FreeBSD ${{ inputs.freebsd_release }})
+  build-freebsd-vm-pkgs:
+    name: Build FreeBSD VM packages (${{ inputs.build_target }})
+    if: ${{ startsWith(inputs.build_target, 'vm-freebsd-') }}
     runs-on: ubuntu-latest
     steps:
       - name: Sparse checkout ameos/ and sys/conf (for newvers.sh)
@@ -38,9 +45,13 @@ jobs:
             sys/conf
           sparse-checkout-cone-mode: true
 
-      - name: Capture build commit metadata
+      - name: Capture build metadata
         run: |
           echo "AMEOS_COMMIT=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+          rel="${BUILD_TARGET#vm-freebsd-}"
+          echo "VM_RELEASE=$rel" >> "$GITHUB_ENV"
+        env:
+          BUILD_TARGET: ${{ inputs.build_target }}
 
       - name: Build native FreeBSD binaries, .pkg repository, and overlay tarball
         uses: vmactions/freebsd-vm@v1
@@ -48,7 +59,7 @@ jobs:
           PKG_VERSION: ${{ inputs.pkg_version }}
           RUN_RUST_TESTS: ${{ inputs.run_rust_tests }}
         with:
-          release: ${{ inputs.freebsd_release }}
+          release: ${{ env.VM_RELEASE }}
           usesh: true
           mem: 4G
           cpu: 2
@@ -107,7 +118,87 @@ jobs:
       - name: Upload FreeBSD binaries, overlay, and .pkg repository
         uses: actions/upload-artifact@v4
         with:
-          name: ameos-freebsd-${{ inputs.freebsd_release }}-pkgs
+          name: ameos-${{ inputs.build_target }}-pkgs
+          path: |
+            _ci_artifacts/bin/
+            _ci_artifacts/ameos-desktop-overlay.tar
+            _ci_artifacts/pkgs/packages/
+            _ci_artifacts/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  build-freebsd-16-native-pkgs:
+    name: Build native FreeBSD 16 packages (desktop-amd64 ABI)
+    if: ${{ inputs.build_target == 'freebsd-16-self-hosted' }}
+    runs-on: ${{ inputs.self_hosted_runner }}
+    steps:
+      - name: Sparse checkout ameos/ and sys/conf (for newvers.sh)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ameos
+            sys/conf
+          sparse-checkout-cone-mode: true
+
+      - name: Verify FreeBSD 16 host and build native FreeBSD:16:amd64 packages
+        env:
+          PKG_VERSION: ${{ inputs.pkg_version }}
+          RUN_RUST_TESTS: ${{ inputs.run_rust_tests }}
+        run: |
+          set -eu
+          export LC_ALL=C
+
+          [ "$(uname -s)" = FreeBSD ] || { echo 'Expected FreeBSD host' >&2; exit 1; }
+          major=$(freebsd-version -u | cut -d. -f1)
+          [ "$major" = 16 ] || { echo "Expected FreeBSD 16 runner for FreeBSD:16:amd64 ABI, got FreeBSD $major" >&2; exit 1; }
+
+          commit_sha=$(git rev-parse --short=12 HEAD)
+          out="$PWD/_ci_artifacts"
+          overlay_dir="$out/overlay_root"
+          rm -rf "$out"
+          mkdir -p "$out/bin" "$overlay_dir"
+
+          if [ "$RUN_RUST_TESTS" = true ]; then
+            cargo test --locked --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader
+            cargo test --locked --manifest-path ameos/Cargo.toml -p amede --no-default-features
+          fi
+
+          sh ameos/scripts/apply-overlay.sh \
+            --profile desktop-amd64 \
+            --destdir "$overlay_dir" \
+            --commit "$commit_sha"
+
+          sh ameos/scripts/build-loader.sh --destdir "$overlay_dir"
+          sh ameos/scripts/build-desktop.sh --destdir "$overlay_dir"
+
+          cp ameos/target/release/ame-loader "$out/bin/ame-loader"
+          cp ameos/target/release/amede "$out/bin/amede"
+          chmod 0755 "$out/bin/ame-loader" "$out/bin/amede"
+
+          set -- sh ameos/ports/build-pkgs.sh \
+            --build --pkg-repo \
+            --outdir "$out/pkgs" \
+            --abi "FreeBSD:16:amd64" \
+            --loader-bin "$out/bin/ame-loader" \
+            --desktop-bin "$out/bin/amede"
+          if [ -n "${PKG_VERSION:-}" ]; then
+            set -- "$@" --version "$PKG_VERSION"
+          fi
+          "$@"
+
+          tar -cf "$out/ameos-desktop-overlay.tar" -C "$overlay_dir" .
+          rm -rf "$overlay_dir" "$out/pkgs/stage"
+
+          (
+            cd "$out"
+            sha256 -r bin/ame-loader bin/amede ameos-desktop-overlay.tar pkgs/packages/*.pkg > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Upload native FreeBSD:16:amd64 binaries, overlay, and .pkg repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: ameos-freebsd-16-amd64-pkgs
           path: |
             _ci_artifacts/bin/
             _ci_artifacts/ameos-desktop-overlay.tar

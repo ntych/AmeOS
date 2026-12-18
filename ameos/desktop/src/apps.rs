@@ -49,7 +49,23 @@ impl DesktopApp {
 pub fn discover_apps() -> Vec<DesktopApp> {
     let dirs = default_app_dirs();
     let lang = preferred_lang();
-    discover_apps_in(&dirs, lang.as_deref())
+    let desktops = current_desktops();
+    discover_apps_in_desktops(&dirs, lang.as_deref(), &desktops)
+}
+
+fn current_desktops() -> Vec<String> {
+    if let Ok(raw) = env::var("XDG_CURRENT_DESKTOP") {
+        let parsed: Vec<String> = raw
+            .split(':')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    vec!["AmeDE".into(), "Wayfire".into()]
 }
 
 fn default_app_dirs() -> Vec<PathBuf> {
@@ -86,7 +102,17 @@ fn preferred_lang() -> Option<String> {
     None
 }
 
+#[cfg(test)]
 pub fn discover_apps_in(dirs: &[PathBuf], lang: Option<&str>) -> Vec<DesktopApp> {
+    let desktops = vec!["AmeDE".to_owned(), "Wayfire".to_owned()];
+    discover_apps_in_desktops(dirs, lang, &desktops)
+}
+
+pub fn discover_apps_in_desktops(
+    dirs: &[PathBuf],
+    lang: Option<&str>,
+    current_desktops: &[String],
+) -> Vec<DesktopApp> {
     let mut seen_ids = HashSet::new();
     let mut apps = Vec::new();
 
@@ -124,7 +150,10 @@ pub fn discover_apps_in(dirs: &[PathBuf], lang: Option<&str>) -> Vec<DesktopApp>
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            if let Some(app) = parse_desktop_entry(&id, &content, lang) {
+            let location = path.to_string_lossy();
+            if let Some(app) =
+                parse_desktop_entry_for(&id, &location, &content, lang, current_desktops)
+            {
                 apps.push(app);
             }
         }
@@ -140,14 +169,29 @@ pub fn discover_apps_in(dirs: &[PathBuf], lang: Option<&str>) -> Vec<DesktopApp>
     apps
 }
 
+#[cfg(test)]
 pub fn parse_desktop_entry(id: &str, content: &str, lang: Option<&str>) -> Option<DesktopApp> {
+    let desktops = vec!["AmeDE".to_owned(), "Wayfire".to_owned()];
+    parse_desktop_entry_for(id, id, content, lang, &desktops)
+}
+
+pub fn parse_desktop_entry_for(
+    id: &str,
+    desktop_location: &str,
+    content: &str,
+    lang: Option<&str>,
+    current_desktops: &[String],
+) -> Option<DesktopApp> {
     let mut in_entry = false;
     let mut entry_type: Option<&str> = None;
     let mut name_default: Option<String> = None;
     let mut name_lang: Option<String> = None;
     let mut name_full_locale: Option<String> = None;
+    let mut icon: Option<&str> = None;
     let mut exec_raw: Option<&str> = None;
     let mut try_exec: Option<&str> = None;
+    let mut only_show_in: Option<&str> = None;
+    let mut not_show_in: Option<&str> = None;
     let mut hidden = false;
     let mut no_display = false;
     let mut terminal = false;
@@ -174,8 +218,13 @@ pub fn parse_desktop_entry(id: &str, content: &str, lang: Option<&str>) -> Optio
         match key {
             "Type" => entry_type = Some(val),
             "Name" => name_default = sanitize_name(val),
+            "Icon" => {
+                icon = (!val.is_empty() && !val.chars().any(char::is_control)).then_some(val);
+            }
             "Exec" => exec_raw = Some(val),
             "TryExec" => try_exec = Some(val),
+            "OnlyShowIn" => only_show_in = Some(val),
+            "NotShowIn" => not_show_in = Some(val),
             "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
             "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
             "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
@@ -194,6 +243,30 @@ pub fn parse_desktop_entry(id: &str, content: &str, lang: Option<&str>) -> Optio
     if entry_type != Some("Application") || hidden || no_display {
         return None;
     }
+    if let Some(list) = only_show_in {
+        let entries: Vec<&str> = list
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !entries.is_empty()
+            && !entries
+                .iter()
+                .any(|want| current_desktops.iter().any(|cur| cur == want))
+        {
+            return None;
+        }
+    }
+    if let Some(list) = not_show_in {
+        if list
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|deny| current_desktops.iter().any(|cur| cur == deny))
+        {
+            return None;
+        }
+    }
     if let Some(probe) = try_exec.filter(|s| !s.is_empty()) {
         if !executable_exists(probe) {
             return None;
@@ -201,7 +274,7 @@ pub fn parse_desktop_entry(id: &str, content: &str, lang: Option<&str>) -> Optio
     }
 
     let name = name_full_locale.or(name_lang).or(name_default)?;
-    let exec = parse_exec_line(exec_raw?)?;
+    let exec = parse_exec_line(exec_raw?, &name, icon, desktop_location)?;
     Some(DesktopApp {
         id: id.to_owned(),
         name,
@@ -221,18 +294,40 @@ fn sanitize_name(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
 fn executable_exists(name: &str) -> bool {
     let path = Path::new(name);
     if path.components().count() > 1 {
-        return path.is_file();
+        return is_executable_file(path);
     }
-    env::var_os("PATH")
-        .is_some_and(|paths| env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+    env::var_os("PATH").is_some_and(|paths| {
+        env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(name)))
+    })
 }
 
-/// Tokenize a Freedesktop `Exec=` value without invoking a shell, stripping
-/// standard `%f`/`%u`/`%F`/`%U`/`%i`/`%c`/`%k` field codes safely.
-pub fn parse_exec_line(raw: &str) -> Option<Vec<String>> {
+/// Tokenize a Freedesktop `Exec=` value without invoking a shell. Expands
+/// metadata codes (`%c`, `%k`, `%i`) per the Desktop Entry Specification and
+/// removes file/URL codes (`%f`, `%F`, `%u`, `%U`, etc.) on plain launches.
+pub fn parse_exec_line(
+    raw: &str,
+    app_name: &str,
+    icon: Option<&str>,
+    desktop_location: &str,
+) -> Option<Vec<String>> {
     if raw.chars().any(char::is_control) {
         return None;
     }
@@ -270,10 +365,19 @@ pub fn parse_exec_line(raw: &str) -> Option<Vec<String>> {
 
     let mut cleaned = Vec::with_capacity(tokens.len());
     for (idx, tok) in tokens.into_iter().enumerate() {
-        if idx > 0 && is_field_code(&tok) {
-            continue;
+        if idx > 0 {
+            if tok == "%i" {
+                if let Some(icon_name) = icon {
+                    cleaned.push("--icon".into());
+                    cleaned.push(icon_name.to_owned());
+                }
+                continue;
+            }
+            if is_file_field_code(&tok) {
+                continue;
+            }
         }
-        let expanded = expand_percent(&tok);
+        let expanded = expand_percent(&tok, app_name, desktop_location);
         if !expanded.is_empty() {
             cleaned.push(expanded);
         }
@@ -281,14 +385,14 @@ pub fn parse_exec_line(raw: &str) -> Option<Vec<String>> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-fn is_field_code(tok: &str) -> bool {
+fn is_file_field_code(tok: &str) -> bool {
     matches!(
         tok,
-        "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%i" | "%c" | "%k" | "%v" | "%m"
+        "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m"
     )
 }
 
-fn expand_percent(tok: &str) -> String {
+fn expand_percent(tok: &str, app_name: &str, desktop_location: &str) -> String {
     let mut out = String::with_capacity(tok.len());
     let mut chars = tok.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -298,9 +402,15 @@ fn expand_percent(tok: &str) -> String {
                     chars.next();
                     out.push('%');
                 }
-                Some(
-                    'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm',
-                ) => {
+                Some('c') => {
+                    chars.next();
+                    out.push_str(app_name);
+                }
+                Some('k') => {
+                    chars.next();
+                    out.push_str(desktop_location);
+                }
+                Some('f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'v' | 'm') => {
                     chars.next();
                 }
                 _ => out.push('%'),
@@ -338,30 +448,58 @@ Exec=firefox --private-window
     }
 
     #[test]
-    fn skips_hidden_nodisplay_and_non_application_entries() {
+    fn skips_hidden_nodisplay_desktop_filtered_and_non_application_entries() {
         for bad in [
             "[Desktop Entry]\nType=Link\nName=Docs\nExec=firefox\n",
             "[Desktop Entry]\nType=Application\nName=Hidden\nExec=sh\nHidden=true\n",
             "[Desktop Entry]\nType=Application\nName=Helper\nExec=sh\nNoDisplay=true\n",
+            "[Desktop Entry]\nType=Application\nName=GnomeOnly\nOnlyShowIn=GNOME;KDE;\nExec=gnome-tool\n",
+            "[Desktop Entry]\nType=Application\nName=NotAme\nNotShowIn=AmeDE;XFCE;\nExec=other-tool\n",
             "[Desktop Entry]\nType=Application\nName=Missing\nTryExec=/nonexistent/ameos-bin\nExec=sh\n",
         ] {
             assert_eq!(parse_desktop_entry("bad.desktop", bad, None), None, "{bad}");
         }
+        let matching =
+            "[Desktop Entry]\nType=Application\nName=Wayfire Tool\nOnlyShowIn=Wayfire;Sway;\nExec=wf-tool\n";
+        assert_eq!(
+            parse_desktop_entry("wf.desktop", matching, None)
+                .unwrap()
+                .name,
+            "Wayfire Tool"
+        );
     }
 
     #[test]
-    fn exec_parser_handles_quotes_escapes_and_rejects_unterminated() {
+    fn exec_parser_expands_metadata_codes_and_rejects_unterminated() {
         assert_eq!(
-            parse_exec_line(r#"env "FOO=bar baz" /usr/local/bin/app --pct=100%% %F"#),
+            parse_exec_line(
+                r#"viewer --title %c --open %k %i --pct=100%% "FOO=bar baz" %F"#,
+                "My Viewer",
+                Some("viewer-icon"),
+                "/usr/local/share/applications/viewer.desktop",
+            ),
             Some(vec![
-                "env".into(),
-                "FOO=bar baz".into(),
-                "/usr/local/bin/app".into(),
+                "viewer".into(),
+                "--title".into(),
+                "My Viewer".into(),
+                "--open".into(),
+                "/usr/local/share/applications/viewer.desktop".into(),
+                "--icon".into(),
+                "viewer-icon".into(),
                 "--pct=100%".into(),
+                "FOO=bar baz".into(),
             ])
         );
-        assert_eq!(parse_exec_line("\"unterminated"), None);
-        assert_eq!(parse_exec_line("bad\ncmd"), None);
+        // %i expands to nothing when Icon is absent
+        assert_eq!(
+            parse_exec_line("viewer %i --ok", "Viewer", None, "viewer.desktop"),
+            Some(vec!["viewer".into(), "--ok".into()])
+        );
+        assert_eq!(
+            parse_exec_line("\"unterminated", "App", None, "a.desktop"),
+            None
+        );
+        assert_eq!(parse_exec_line("bad\ncmd", "App", None, "a.desktop"), None);
     }
 
     #[test]
@@ -409,6 +547,30 @@ Exec=firefox --private-window
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "User Alpha");
         assert_eq!(apps[0].exec, vec!["alpha", "--user"]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_exec_requires_executable_permission_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = env::temp_dir().join(format!(
+            "amede-tryexec-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let non_exec = base.join("tool");
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!executable_exists(non_exec.to_str().unwrap()));
+
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(executable_exists(non_exec.to_str().unwrap()));
 
         let _ = fs::remove_dir_all(&base);
     }

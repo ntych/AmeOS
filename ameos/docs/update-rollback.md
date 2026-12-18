@@ -37,23 +37,30 @@ ame-be list
 
 ## 3. Установка или обновление собственных пакетов AmeOS (`.pkg`)
 
-### Из артефактов GitHub Actions (без VPS и локальной сборки)
+### Из артефактов GitHub Actions (`.github/workflows/build-ameos-pkgs.yml`)
 
-Workflow `.github/workflows/build-ameos-pkgs.yml` собирает на бесплатном раннере
-через `vmactions/freebsd-vm` готовый локальный `pkg`-репозиторий с 4 пакетами:
+Workflow поддерживает два режима сборки:
+- **`freebsd-16-self-hosted`** — нативная сборка под `FreeBSD:16:amd64` (точно
+  совпадает с целевым ABI профиля `desktop-amd64.conf` для установленной AmeOS 16-CURRENT);
+- **`vm-freebsd-15.0` / `vm-freebsd-14.2`** — бесплатная сборка на `ubuntu-latest`
+  через `vmactions/freebsd-vm` (выпускает бинарные `ameos-loader`/`ameos-desktop`
+  для FreeBSD 15/14 и кросс-версионные `FreeBSD:*:*` пакеты `ameos-themes` и `ameos-base`).
 
-- `ameos-themes` — канонические токены тем `Amaterasu`, `Sakura`, `OLED`;
-- `ameos-base` — системные утилиты `ame-net`, `ame-be`, `ame-update`, `ameos-hw-report`;
-- `ameos-loader` — загрузочное TUI-меню `ame-loader` и `rc.d`-сервис;
-- `ameos-desktop` — оболочка `AmeDE`, сессия `Wayfire`, `ame-notify`, `ame-theme`, `ame-locale`, `ame-display`, `ameos-setup-user`.
+Состав локального `pkg`-репозитория (4 пакета):
 
-После распаковки скачанного архива в `/var/db/ameos-local-pkg`:
+- `ameos-themes` (`FreeBSD:*:*`) — канонические токены тем `Amaterasu`, `Sakura`, `OLED`;
+- `ameos-base` (`FreeBSD:*:*`) — системные утилиты `ame-be`, `ame-net`, `ame-update`, `ameos-hw-report`;
+- `ameos-loader` (ABI хоста) — загрузочное TUI-меню `ame-loader` и `rc.d`-сервис;
+- `ameos-desktop` (ABI хоста) — оболочка `AmeDE`, сессия `Wayfire`, `ame-notify`, `ame-theme`, `ame-locale`, `ame-display`, `ameos-setup-user`.
+
+После распаковки скачанного архива (сохраняющего структуру `pkgs/packages/`) в
+`/var/db/ameos-local-pkg` на хосте с соответствующим ABI FreeBSD:
 
 ```sh
-pkg add /var/db/ameos-local-pkg/ameos-themes-*.pkg \
-        /var/db/ameos-local-pkg/ameos-base-*.pkg \
-        /var/db/ameos-local-pkg/ameos-loader-*.pkg \
-        /var/db/ameos-local-pkg/ameos-desktop-*.pkg
+pkg add /var/db/ameos-local-pkg/pkgs/packages/ameos-themes-*.pkg \
+        /var/db/ameos-local-pkg/pkgs/packages/ameos-base-*.pkg \
+        /var/db/ameos-local-pkg/pkgs/packages/ameos-loader-*.pkg \
+        /var/db/ameos-local-pkg/pkgs/packages/ameos-desktop-*.pkg
 ```
 
 ## 4. Транзакционное обновление системы (`ame-update`)

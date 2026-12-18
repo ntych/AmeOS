@@ -25,7 +25,9 @@ const tools = path.join(temp, 'fake tools');
 const tool = name => posix(path.join(tools, name));
 const prefix = 'ameos-pre-update-';
 const probe = ['bectl', 'check'];
+const pkgCheck = ['pkg', '-N'];
 const preview = ['pkg', 'upgrade', '-n'];
+const listBe = ['bectl', 'list', '-H', '-C', 'creation'];
 const key = 'release key.pub';
 const artifacts = 'release media';
 const verify = ['verify-release', '--pubkey', key, '--artifacts-dir', artifacts];
@@ -102,13 +104,21 @@ check)
     [ "$TEST_FAIL" != check ]
     ;;
 list)
-    printf 'default\\tNR\\t/\\nameos-pre-update-recent\\t-\\t-\\nameos-pre-update-old\\t-\\t-\\n'
+    if [ -n "\${TEST_BE_LIST:-}" ]; then
+        printf '%b' "$TEST_BE_LIST"
+    else
+        printf 'default\\tNR\\t/\\nunrelated-experiment\\t-\\t-\\nameos-pre-update-recent\\t-\\t-\\nameos-pre-update-old\\t-\\t-\\n'
+    fi
     ;;
 *) exit 2 ;;
 esac`);
   stub('ame-be', `if [ "$TEST_FAIL" = "$1" ]; then exit 31; fi
 if [ "$1" = status ]; then printf 'active_now=default\\n'; fi`);
-  stub('pkg', `if [ "$TEST_FAIL" = pkg ]; then exit 32; fi
+  stub('pkg', `if [ "\${1:-}" = -N ]; then
+    [ "$TEST_FAIL" != pkg-bootstrap ]
+    exit $?
+fi
+if [ "$TEST_FAIL" = pkg ]; then exit 32; fi
 printf 'package output\\n'`);
   stub('sign-release', `if [ "$TEST_FAIL" = helper ]; then exit 33; fi`);
   // Git Bash can mount the Windows temp directory at /tmp.
@@ -147,7 +157,7 @@ printf 'package output\\n'`);
       const r = success(args);
       assert.equal(r.stdout, `version=${pretty}\nactive_now=default\npackage output\n`);
       assert.equal(r.stderr, '');
-      assert.deepEqual(r.calls, [probe, ['ame-be', 'status'], preview]);
+      assert.deepEqual(r.calls, [probe, ['ame-be', 'status'], pkgCheck, preview]);
       assert.equal(fs.existsSync(path.join(temp, 'injected')), false);
     }
   });
@@ -161,24 +171,38 @@ printf 'package output\\n'`);
       fs.writeFileSync(release, data);
       const r = success(['check'], { TEST_FAIL: 'check' });
       assert.equal(r.stdout, `version=${version}\nboot_env=unavailable\npackage output\n`);
-      assert.deepEqual(r.calls, [probe, preview]);
+      assert.deepEqual(r.calls, [probe, pkgCheck, preview]);
     }
     const r = success([], { AMEOS_OS_RELEASE: missing, AMEOS_BECTL_BIN: missing });
     assert.match(r.stdout, /^version=unknown\nboot_env=unavailable\n/);
-    assert.deepEqual(r.calls, [preview]);
+    assert.deepEqual(r.calls, [pkgCheck, preview]);
   });
 
-  check('missing pkg is informational in status and fatal in check and upgrade', () => {
+  check('missing or unbootstrapped pkg is informational in status and fatal in check and upgrade', () => {
     const env = { AMEOS_PKG_BIN: missing };
     const st = success(['status'], env);
     assert.match(st.stdout, /^pkg=missing$/m);
     assert.deepEqual(st.calls, [probe, ['ame-be', 'status']]);
     const r = run(['check'], env);
     assert.notEqual(r.status, 0);
-    assert.match(r.stderr, /pkg not found/);
+    assert.match(r.stderr, /pkg is not installed\/bootstrapped/);
     assert.deepEqual(r.calls, st.calls);
-    rejected(['upgrade'], /pkg not found/, env);
-    rejected(['upgrade', '--no-be', '--dry-run'], /pkg not found/, env);
+    rejected(['upgrade'], /pkg is not installed\/bootstrapped/, env);
+    rejected(['upgrade', '--no-be', '--dry-run'], /pkg is not installed\/bootstrapped/, env);
+
+    // Base-system pkg shim present, but `pkg -N` fails because pkg is not bootstrapped yet.
+    const unboot = { TEST_FAIL: 'pkg-bootstrap' };
+    const stShim = success(['status'], unboot);
+    assert.match(stShim.stdout, /^pkg=missing$/m);
+    assert.deepEqual(stShim.calls, [probe, ['ame-be', 'status'], pkgCheck]);
+    const chkShim = run(['check'], unboot);
+    assert.notEqual(chkShim.status, 0);
+    assert.match(chkShim.stderr, /pkg is not installed\/bootstrapped/);
+    assert.deepEqual(chkShim.calls, [probe, ['ame-be', 'status'], pkgCheck]);
+    const upShim = run(['upgrade', '--no-be', '--dry-run'], unboot);
+    assert.notEqual(upShim.status, 0);
+    assert.match(upShim.stderr, /pkg is not installed\/bootstrapped/);
+    assert.deepEqual(upShim.calls, [pkgCheck]);
   });
 
   check('status and check propagate helper and package preview failures', () => {
@@ -187,7 +211,7 @@ printf 'package output\\n'`);
     assert.deepEqual(st.calls, [probe, ['ame-be', 'status']]);
     const r = run(['check'], { TEST_FAIL: 'pkg' });
     assert.equal(r.status, 32);
-    assert.deepEqual(r.calls, [probe, ['ame-be', 'status'], preview]);
+    assert.deepEqual(r.calls, [probe, ['ame-be', 'status'], pkgCheck, preview]);
   });
 
   check('default upgrade creates a UTC snapshot before interactive pkg and prints recovery steps', () => {
@@ -195,10 +219,10 @@ printf 'package output\\n'`);
     const before = utc();
     const r = success(['upgrade'], { TZ: 'UTC+9' });
     const after = utc();
-    const name = r.calls[1][2];
+    const name = r.calls[2][2];
     assert.match(name, /^ameos-pre-update-\d{8}-\d{6}$/);
     assert.ok(name >= prefix + before && name <= prefix + after, name);
-    assert.deepEqual(r.calls, [probe, ['ame-be', 'snapshot', name], ['pkg', 'upgrade']]);
+    assert.deepEqual(r.calls, [pkgCheck, probe, ['ame-be', 'snapshot', name], ['pkg', 'upgrade']]);
     assert.ok(r.stdout.endsWith(`ame-update rollback ${name}\n`));
   });
 
@@ -207,29 +231,42 @@ printf 'package output\\n'`);
     assert.equal(name.length, 64);
     const r = success(['upgrade', '--keep-be', '2', '--yes', '--be-name', name]);
     assert.deepEqual(r.calls, [
-      probe, ['ame-be', 'snapshot', name], ['pkg', 'upgrade', '-y'],
+      pkgCheck, probe, ['ame-be', 'snapshot', name], ['pkg', 'upgrade', '-y'],
       ['ame-be', 'prune', '--keep', '2', '--prefix', prefix],
     ]);
     assert.ok(r.stdout.includes(`ame-update rollback ${name}`));
   });
 
-  check('dry-run delegates BE previews and prints the package plan without invoking pkg', () => {
+  check('dry-run accounts for planned pre-update snapshots in prune preview and omits pkg execution', () => {
+    // Non-prefix custom --be-name does not occupy a pre-update retention slot -> delegates directly to ame-be prune.
     const r = success(['upgrade', '--dry-run', '--yes', '--be-name', 'safe', '--keep-be', '1']);
     assert.deepEqual(r.calls, [
-      probe, ['ame-be', 'snapshot', 'safe', '--dry-run'],
+      pkgCheck, probe, ['ame-be', 'snapshot', 'safe', '--dry-run'],
       ['ame-be', 'prune', '--keep', '1', '--prefix', prefix, '--dry-run'],
     ]);
     assert.match(r.stdout, /would run: .*pkg upgrade -y$/m);
+
+    // Default pre-update snapshot WOULD take slot #1 under --keep-be 1, so BOTH existing pre-update BEs would be pruned.
+    const proj = success(['upgrade', '--dry-run', '--keep-be', '1']);
+    assert.match(proj.stdout, /would destroy: .*bectl destroy ameos-pre-update-recent/);
+    assert.match(proj.stdout, /would destroy: .*bectl destroy ameos-pre-update-old/);
+    assert.doesNotMatch(proj.stdout, /unrelated-experiment/);
+
+    // Under --keep-be 2, planned snapshot takes slot #1, recent takes slot #2, only old is pruned.
+    const proj2 = success(['upgrade', '--dry-run', '--keep-be', '2']);
+    assert.doesNotMatch(proj2.stdout, /ameos-pre-update-recent/);
+    assert.match(proj2.stdout, /would destroy: .*bectl destroy ameos-pre-update-old/);
+
     const plain = success(['upgrade', '--no-be', '--dry-run']);
     assert.match(plain.stdout, /would run: .*pkg upgrade$/m);
-    assert.deepEqual(plain.calls, []);
+    assert.deepEqual(plain.calls, [pkgCheck]);
   });
 
   check('snapshot failure blocks pkg, pkg failure blocks prune, prune failure propagates', () => {
     const args = ['upgrade', '--be-name', 'before', '--keep-be', '3'];
-    const calls = [probe, ['ame-be', 'snapshot', 'before'], ['pkg', 'upgrade'],
+    const calls = [pkgCheck, probe, ['ame-be', 'snapshot', 'before'], ['pkg', 'upgrade'],
       ['ame-be', 'prune', '--keep', '3', '--prefix', prefix]];
-    for (const [failure, status, count] of [['snapshot', 31, 2], ['pkg', 32, 3], ['prune', 31, 4]]) {
+    for (const [failure, status, count] of [['snapshot', 31, 3], ['pkg', 32, 4], ['prune', 31, 5]]) {
       const r = run(args, { TEST_FAIL: failure });
       assert.equal(r.status, status);
       assert.deepEqual(r.calls, calls.slice(0, count));
@@ -242,19 +279,23 @@ printf 'package output\\n'`);
     const r = run(['upgrade'], env);
     assert.notEqual(r.status, 0);
     assert.match(r.stderr, /ame-be not found/);
-    assert.deepEqual(r.calls, [probe]);
-    rejected(['rollback'], /ame-be not found/, env);
+    assert.deepEqual(r.calls, [pkgCheck, probe]);
+    const rb = run(['rollback'], env);
+    assert.notEqual(rb.status, 0);
+    assert.match(rb.stderr, /ame-be not found/);
+    assert.deepEqual(rb.calls, [listBe]);
+    rejected(['rollback', 'explicit-be'], /ame-be not found/, env);
   });
 
   check('--no-be bypasses BE tools and omits the warning and recovery hint', () => {
     const r = success(['upgrade', '--no-be', '--yes'], { AMEOS_BE_BIN: missing });
-    assert.deepEqual(r.calls, [['pkg', 'upgrade', '-y']]);
+    assert.deepEqual(r.calls, [pkgCheck, ['pkg', 'upgrade', '-y']]);
     assert.equal(r.stderr, '');
     assert.doesNotMatch(r.stdout, /rollback/);
   });
 
   check('missing or unsupported bectl warns by default and fails for explicit BE requests', () => {
-    for (const [env, calls] of [[{ AMEOS_BECTL_BIN: missing }, []], [{ TEST_FAIL: 'check' }, [probe]]]) {
+    for (const [env, calls] of [[{ AMEOS_BECTL_BIN: missing }, [pkgCheck]], [{ TEST_FAIL: 'check' }, [pkgCheck, probe]]]) {
       const r = success(['upgrade'], env);
       assert.deepEqual(r.calls, [...calls, ['pkg', 'upgrade']]);
       assert.match(r.stderr, /warning: .*skipped.*non-ZFS/i);
@@ -287,23 +328,33 @@ printf 'package output\\n'`);
     ]) rejected(args, /ame-update:/);
   });
 
-  check('rollback forwards optional name and flags without probing pkg or bectl', () => {
-    for (const args of [[], ['--temp'], ['--dry-run'], ['old'], ['old', '--temp', '--dry-run']]) {
-      const r = success(['rollback', ...args], { AMEOS_PKG_BIN: missing });
+  check('automatic rollback targets newest pre-update BE, skips unrelated BEs, and preserves explicit rollback', () => {
+    // Explicit name delegates directly without probing pkg or bectl.
+    for (const args of [['old'], ['old', '--temp', '--dry-run']]) {
+      const r = success(['rollback', ...args], { AMEOS_PKG_BIN: missing, AMEOS_BECTL_BIN: missing });
       assert.deepEqual(r.calls, [['ame-be', 'rollback', ...args]]);
     }
-    assert.equal(run(['rollback'], { TEST_FAIL: 'rollback' }).status, 31);
+    // Automatic rollback ignores newer unrelated-experiment BE and picks ameos-pre-update-recent.
+    for (const extra of [[], ['--temp'], ['--dry-run']]) {
+      const r = success(['rollback', ...extra], { AMEOS_PKG_BIN: missing });
+      assert.deepEqual(r.calls, [listBe, ['ame-be', 'rollback', 'ameos-pre-update-recent', ...extra]]);
+    }
+    // Automatic rollback fails cleanly when no inactive ameos-pre-update-* BE exists.
+    const noMatch = run(['rollback'], { TEST_BE_LIST: 'default\\tNR\\t/\\nunrelated-experiment\\t-\\t-\\n' });
+    assert.notEqual(noMatch.status, 0);
+    assert.match(noMatch.stderr, /no inactive ameos-pre-update-\* boot environment/);
+    assert.deepEqual(noMatch.calls, [listBe]);
+    assert.equal(run(['rollback', 'old'], { TEST_FAIL: 'rollback' }).status, 31);
   });
 
   check('real ame-be previews creation, scoped pruning and temporary rollback without writes', () => {
     const env = { AMEOS_BE_BIN: posix(path.join(source, 'scripts/ame-be')) };
-    const list = ['bectl', 'list', '-H', '-C', 'creation'];
     const up = success(['upgrade', '--be-name', 'before', '--keep-be', '1', '--dry-run'], env);
-    assert.deepEqual(up.calls, [probe, list, list]);
+    assert.deepEqual(up.calls, [pkgCheck, probe, listBe, listBe]);
     assert.match(up.stdout, /would run: .*bectl create before/);
     assert.match(up.stdout, /would destroy: .*bectl destroy ameos-pre-update-old/);
     const back = success(['rollback', '--temp', '--dry-run'], env);
-    assert.deepEqual(back.calls, [list]);
+    assert.deepEqual(back.calls, [listBe, listBe]);
     assert.match(back.stdout, /bectl activate -t ameos-pre-update-recent/);
   });
 
