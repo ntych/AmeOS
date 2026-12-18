@@ -151,8 +151,12 @@ impl Layout {
         let px = x.floor() as i32;
         let py = y.floor() as i32;
 
-        // While locked, block every desktop surface and only allow the Unlock button.
+        // While locked, block every desktop surface and only allow the Unlock button
+        // (and nothing at all while the OLED blackout screen is displayed).
         if scene.lock.is_locked() {
+            if scene.lock.idle_state(scene.theme, now) == IdleState::OledBlanked {
+                return None;
+            }
             let shift = scene.lock.oled_shift(scene.theme, now);
             return self
                 .rect(self.unlock_button(shift))
@@ -206,6 +210,7 @@ pub struct Scene {
     pub notifications: NotificationCenter,
     pub lock: LockScreen,
     spool_path: Option<PathBuf>,
+    spool_dir: Option<PathBuf>,
     last_spool_poll: Instant,
     last_minute_bucket: u64,
     last_oled_shift: (i32, i32),
@@ -217,13 +222,34 @@ pub struct Scene {
 impl Scene {
     pub fn new(theme: Theme) -> Result<Self, Box<dyn Error>> {
         let now = Instant::now();
+        let lock = LockScreen::new(now)?;
         let font = Font::from_bytes(load_font()?, FontSettings::default())?;
         Ok(Self {
             theme,
             launcher: false,
             notifications: NotificationCenter::new(),
-            lock: LockScreen::new(now),
+            lock,
             spool_path: NotificationCenter::default_spool_path(),
+            spool_dir: NotificationCenter::default_spool_dir(),
+            last_spool_poll: now,
+            last_minute_bucket: current_minute_bucket(),
+            last_oled_shift: (0, 0),
+            font,
+            background: Vec::new(),
+            background_key: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_lock(theme: Theme, lock: LockScreen, now: Instant) -> Result<Self, Box<dyn Error>> {
+        let font = Font::from_bytes(load_font()?, FontSettings::default())?;
+        Ok(Self {
+            theme,
+            launcher: false,
+            notifications: NotificationCenter::new(),
+            lock,
+            spool_path: None,
+            spool_dir: None,
             last_spool_poll: now,
             last_minute_bucket: current_minute_bucket(),
             last_oled_shift: (0, 0),
@@ -243,29 +269,53 @@ impl Scene {
         self.notifications.push(title, body, urgency, now)
     }
 
+    /// Engage auto-lock immediately if the inactivity timeout has already
+    /// elapsed before processing new input.
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
-    pub fn record_activity(&mut self, now: Instant) {
-        self.lock.record_activity(now);
+    pub fn check_overdue_lock(&mut self, now: Instant) -> bool {
+        if self.lock.check_overdue_lock(now) {
+            self.launcher = false;
+            return true;
+        }
+        false
+    }
+
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    pub fn record_activity(&mut self, now: Instant) -> bool {
+        self.lock.record_activity(self.theme, now)
     }
 
     /// Advance timers (notification expiry, external spool intake, idle
-    /// auto-lock, OLED pixel shift, lock-screen clock minute rollover).
+    /// auto-lock, dimming, OLED blanking, pixel shift, lock-screen clock).
     /// Returns `true` when the visual scene changed and needs a redraw.
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     pub fn tick(&mut self, now: Instant) -> bool {
-        let mut changed = self.notifications.prune_expired(now);
+        let mut notif_changed = self.notifications.prune_expired(now);
 
         if now.saturating_duration_since(self.last_spool_poll) >= SPOOL_POLL_INTERVAL {
             self.last_spool_poll = now;
             if let Some(path) = &self.spool_path {
                 if self.notifications.poll_spool_file(path, now) > 0 {
-                    changed = true;
+                    notif_changed = true;
+                }
+            }
+            if let Some(dir) = &self.spool_dir {
+                if self.notifications.poll_spool_dir(dir, now) > 0 {
+                    notif_changed = true;
                 }
             }
         }
 
+        let mut changed = false;
         if self.lock.tick(self.theme, now) {
-            self.launcher = false;
+            if self.lock.is_locked() {
+                self.launcher = false;
+            }
+            changed = true;
+        }
+
+        let is_oled_blanked = self.lock.idle_state(self.theme, now) == IdleState::OledBlanked;
+        if notif_changed && !is_oled_blanked {
             changed = true;
         }
 
@@ -300,7 +350,7 @@ impl Scene {
 
         consider(self.notifications.next_expiry());
         consider(self.lock.next_deadline(self.theme, now));
-        if self.spool_path.is_some() {
+        if self.spool_path.is_some() || self.spool_dir.is_some() {
             consider(self.last_spool_poll.checked_add(SPOOL_POLL_INTERVAL));
         }
         earliest
@@ -323,6 +373,8 @@ impl Scene {
             let layout = Layout::new(width, height);
             let mut frame = Frame {
                 canvas: Canvas::new(pixels, width, height, width as usize)?,
+                width,
+                height,
                 layout,
                 font: &self.font,
             };
@@ -340,6 +392,8 @@ impl Scene {
         let layout = Layout::new(width, height);
         let mut frame = Frame {
             canvas: Canvas::new(pixels, width, height, width as usize)?,
+            width,
+            height,
             layout,
             font: &self.font,
         };
@@ -488,10 +542,7 @@ impl Scene {
 
         // Idle dimming veil (especially important for OLED static chrome protection)
         if let IdleState::Dimmed { opacity } = idle_state {
-            frame.rect(
-                Rect::new(0, 0, layout.width as u32, layout.height as u32),
-                Color::rgba(0, 0, 0, opacity),
-            );
+            frame.fill_screen(Color::rgba(0, 0, 0, opacity));
         }
 
         // Lock screen overlay
@@ -572,10 +623,7 @@ impl Scene {
         } else {
             Color::rgba(10, 8, 18, 218)
         };
-        frame.rect(
-            Rect::new(0, 0, layout.width as u32, layout.height as u32),
-            veil,
-        );
+        frame.fill_screen(veil);
 
         let shift = self.lock.oled_shift(self.theme, now);
         let card = layout.lock_card(shift);
@@ -697,11 +745,18 @@ fn current_minute_bucket() -> u64 {
 
 struct Frame<'a> {
     canvas: Canvas<'a>,
+    width: u32,
+    height: u32,
     layout: Layout,
     font: &'a Font,
 }
 
 impl Frame<'_> {
+    fn fill_screen(&mut self, color: Color) {
+        self.canvas
+            .rect(Rect::new(0, 0, self.width, self.height), color);
+    }
+
     fn rect(&mut self, rect: Rect, color: Color) {
         self.canvas.rect(self.layout.rect(rect), color);
     }
@@ -829,17 +884,19 @@ fn load_font() -> Result<Vec<u8>, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lock::IdlePolicy;
 
-    fn test_scene() -> Option<Scene> {
-        Scene::new(Theme::Amaterasu).ok()
+    fn test_scene(theme: Theme, now: Instant) -> Option<Scene> {
+        let lock = LockScreen::with_config(now, IdlePolicy::default(), None, "test".to_owned(), 0);
+        Scene::with_lock(theme, lock, now).ok()
     }
 
     #[test]
     fn hit_blocks_desktop_surfaces_when_locked() {
-        let Some(mut scene) = test_scene() else {
+        let now = Instant::now();
+        let Some(mut scene) = test_scene(Theme::Oled, now) else {
             return;
         };
-        let now = Instant::now();
         let layout = Layout::new(1100, 700);
 
         // Unlocked: hitting Lock button and DND button works
@@ -908,7 +965,7 @@ mod tests {
             None
         );
 
-        // Unlock button is hittable while locked
+        // Unlock button is hittable while locked (visible)
         let unlock = layout.unlock_button((0, 0));
         assert_eq!(
             layout.hit(
@@ -919,15 +976,28 @@ mod tests {
             ),
             Some(Action::UnlockButton)
         );
+
+        // Once OLED-blanked, even the Unlock button area is not hittable
+        let t_blank = now + Duration::from_secs(crate::lock::DEFAULT_OLED_BLANK_SECS + 5);
+        let shift = scene.lock.oled_shift(Theme::Oled, t_blank);
+        let blank_unlock = layout.unlock_button(shift);
+        assert_eq!(
+            layout.hit(
+                f64::from(blank_unlock.x + 20),
+                f64::from(blank_unlock.y + 20),
+                &scene,
+                t_blank
+            ),
+            None
+        );
     }
 
     #[test]
     fn oled_blanked_renders_nearly_all_black_pixels() {
-        let Some(mut scene) = test_scene() else {
+        let t0 = Instant::now();
+        let Some(mut scene) = test_scene(Theme::Oled, t0) else {
             return;
         };
-        let t0 = Instant::now();
-        scene.theme = Theme::Oled;
         scene.lock.lock(t0);
         let t_blank = t0 + Duration::from_secs(crate::lock::DEFAULT_OLED_BLANK_SECS + 5);
         let mut pixels = vec![0x112233u32; 640 * 420];

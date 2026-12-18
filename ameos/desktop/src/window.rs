@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 use crate::{
-    lock::UnlockResult,
+    lock::{IdleState, UnlockResult},
     notifications::Urgency,
     scene::{pixel_count, Action, Layout, Scene, Theme},
 };
@@ -166,28 +166,39 @@ impl Desktop {
             None => {
                 if self.scene.launcher {
                     self.scene.launcher = false;
-                } else {
-                    self.scene.notifications.dismiss_latest();
+                    self.request_redraw();
                 }
+                return;
             }
         }
         self.request_redraw();
     }
 
-    fn handle_locked_key(&mut self, key: &Key, now: Instant) {
+    fn handle_escape(&mut self) {
+        if self.scene.launcher {
+            self.scene.launcher = false;
+            self.request_redraw();
+        } else if self.scene.notifications.dismiss_latest() {
+            self.request_redraw();
+        }
+    }
+
+    fn handle_locked_key(&mut self, key: &Key, repeat: bool, now: Instant) {
         let mut redraw = false;
         match key.as_ref() {
-            Key::Named(NamedKey::Enter) => {
+            Key::Named(NamedKey::Enter) if !repeat => {
                 if self.scene.lock.submit(now) == UnlockResult::Unlocked {
                     self.scene.record_activity(now);
                 }
                 redraw = true;
             }
             Key::Named(NamedKey::Space) if !self.scene.lock.requires_passcode() => {
-                if self.scene.lock.submit(now) == UnlockResult::Unlocked {
-                    self.scene.record_activity(now);
+                if !repeat {
+                    if self.scene.lock.submit(now) == UnlockResult::Unlocked {
+                        self.scene.record_activity(now);
+                    }
+                    redraw = true;
                 }
-                redraw = true;
             }
             Key::Named(NamedKey::Space) => {
                 redraw = self.scene.lock.push_char(' ', now);
@@ -195,7 +206,7 @@ impl Desktop {
             Key::Named(NamedKey::Backspace) => {
                 redraw = self.scene.lock.backspace(now);
             }
-            Key::Named(NamedKey::Escape) => {
+            Key::Named(NamedKey::Escape) if !repeat => {
                 self.scene.lock.clear_input();
                 redraw = true;
             }
@@ -240,8 +251,7 @@ impl ApplicationHandler for Desktop {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some(view) = &mut self.view else { return };
-        if view.window.id() != id {
+        if self.view.as_ref().is_none_or(|v| v.window.id() != id) {
             return;
         }
         let now = Instant::now();
@@ -249,61 +259,113 @@ impl ApplicationHandler for Desktop {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::ModifiersChanged(new_mods) => self.modifiers = new_mods,
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                view.window.request_redraw()
+                self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                if let Err(error) = view.redraw(&mut self.scene, self.pointer) {
-                    self.error = Some(error);
-                    event_loop.exit();
+                if let Some(view) = &mut self.view {
+                    if let Err(error) = view.redraw(&mut self.scene, self.pointer) {
+                        self.error = Some(error);
+                        event_loop.exit();
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let was_idle = !matches!(
-                    self.scene.lock.idle_state(self.scene.theme, now),
-                    crate::lock::IdleState::Active | crate::lock::IdleState::Locked
-                );
-                let previous = view.action_at(self.pointer, &self.scene, now);
+                if self.scene.check_overdue_lock(now) {
+                    self.pointer = Some(position);
+                    self.request_redraw();
+                    return;
+                }
+                let previous = self
+                    .view
+                    .as_ref()
+                    .and_then(|v| v.action_at(self.pointer, &self.scene, now));
                 self.pointer = Some(position);
-                self.scene.record_activity(now);
-                if was_idle || previous != view.action_at(self.pointer, &self.scene, now) {
-                    view.window.request_redraw();
+                let woke = self.scene.record_activity(now);
+                let current = self
+                    .view
+                    .as_ref()
+                    .and_then(|v| v.action_at(self.pointer, &self.scene, now));
+                if woke || previous != current {
+                    self.request_redraw();
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.pointer = None;
-                view.window.request_redraw();
+                self.request_redraw();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
-                self.scene.record_activity(now);
-                let action = view.action_at(self.pointer, &self.scene, now);
+                if self.scene.check_overdue_lock(now) {
+                    self.request_redraw();
+                    return;
+                }
+                let was_oled_blanked =
+                    self.scene.lock.idle_state(self.scene.theme, now) == IdleState::OledBlanked;
+                let woke = self.scene.record_activity(now);
+                if was_oled_blanked {
+                    self.request_redraw();
+                    return;
+                }
+                let action = self
+                    .view
+                    .as_ref()
+                    .and_then(|v| v.action_at(self.pointer, &self.scene, now));
                 self.activate(action, now);
+                if woke {
+                    self.request_redraw();
+                }
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.scene.record_activity(now);
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } if !is_synthetic && event.state == ElementState::Pressed => {
+                if self.scene.check_overdue_lock(now) {
+                    self.request_redraw();
+                    return;
+                }
+                let was_oled_blanked =
+                    self.scene.lock.idle_state(self.scene.theme, now) == IdleState::OledBlanked;
+                let woke = self.scene.record_activity(now);
+                if was_oled_blanked {
+                    self.request_redraw();
+                    return;
+                }
                 if self.scene.lock.is_locked() {
-                    self.handle_locked_key(&event.logical_key, now);
-                } else if !event.repeat {
-                    match event.logical_key.as_ref() {
-                        Key::Named(NamedKey::Escape) => self.activate(None, now),
-                        Key::Named(NamedKey::F2) => self.activate(Some(Action::Launcher), now),
-                        Key::Character("1") => {
-                            self.activate(Some(Action::Theme(Theme::Amaterasu)), now)
+                    if woke {
+                        self.request_redraw();
+                    }
+                    self.handle_locked_key(&event.logical_key, event.repeat, now);
+                } else {
+                    if woke {
+                        self.request_redraw();
+                    }
+                    if !event.repeat {
+                        match event.logical_key.as_ref() {
+                            Key::Named(NamedKey::Escape) => self.handle_escape(),
+                            Key::Named(NamedKey::F2) => self.activate(Some(Action::Launcher), now),
+                            Key::Character("1") => {
+                                self.activate(Some(Action::Theme(Theme::Amaterasu)), now)
+                            }
+                            Key::Character("2") => {
+                                self.activate(Some(Action::Theme(Theme::Sakura)), now)
+                            }
+                            Key::Character("3") => {
+                                self.activate(Some(Action::Theme(Theme::Oled)), now)
+                            }
+                            Key::Character("t" | "T") => self.activate(Some(Action::Terminal), now),
+                            Key::Character("l" | "L") => self.activate(Some(Action::Lock), now),
+                            Key::Character("d" | "D") => {
+                                self.activate(Some(Action::ToggleDnd), now)
+                            }
+                            Key::Character("n" | "N") => {
+                                self.activate(Some(Action::TestNotification), now)
+                            }
+                            _ => {}
                         }
-                        Key::Character("2") => {
-                            self.activate(Some(Action::Theme(Theme::Sakura)), now)
-                        }
-                        Key::Character("3") => self.activate(Some(Action::Theme(Theme::Oled)), now),
-                        Key::Character("t" | "T") => self.activate(Some(Action::Terminal), now),
-                        Key::Character("l" | "L") => self.activate(Some(Action::Lock), now),
-                        Key::Character("d" | "D") => self.activate(Some(Action::ToggleDnd), now),
-                        Key::Character("n" | "N") => {
-                            self.activate(Some(Action::TestNotification), now)
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -322,6 +384,7 @@ fn launch_terminal() -> std::io::Result<()> {
     };
     let terminal = std::env::var_os("AMEDE_TERMINAL").unwrap_or_else(|| default.into());
     let mut command = Command::new(terminal);
+    command.env_remove("AMEDE_LOCK_PASSCODE");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

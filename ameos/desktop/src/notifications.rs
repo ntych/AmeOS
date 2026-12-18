@@ -176,6 +176,49 @@ impl NotificationCenter {
         spool_path_from(|key| std::env::var_os(key).map(PathBuf::from))
     }
 
+    pub fn default_spool_dir() -> Option<PathBuf> {
+        spool_dir_from(|key| std::env::var_os(key).map(PathBuf::from))
+    }
+
+    /// Consume completed notification batch files from a drop-in directory.
+    ///
+    /// Producers should write a complete batch to a hidden dotfile inside
+    /// `dir` (for example `.tmp-<pid>`) and atomically rename it to a visible
+    /// filename so AmeDE never observes a partially written file.
+    pub fn poll_spool_dir(&mut self, dir: &Path, now: Instant) -> usize {
+        if !is_regular_dir(dir) {
+            return 0;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name_str = name.to_str()?;
+                if name_str.starts_with('.') {
+                    return None;
+                }
+                let path = entry.path();
+                is_regular_file(&path).then_some(path)
+            })
+            .collect();
+        files.sort();
+
+        let mut added = 0;
+        for path in files.into_iter().take(32) {
+            added += self.poll_spool_file(&path, now);
+        }
+        added
+    }
+
+    /// Atomically claim and consume a single spool file.
+    ///
+    /// Coordinates with external producers via non-blocking cooperative file
+    /// locking (`flock` on Unix / `LockFileEx` on Windows) and atomic sibling
+    /// rename. Unreadable files are left untouched, and any read failure after
+    /// claiming preserves the batch instead of deleting unread notifications.
     pub fn poll_spool_file(&mut self, path: &Path, now: Instant) -> usize {
         // Serialize in-process claims: on Windows, concurrent `fs::rename` calls
         // can both open handles to the same file before the first rename completes
@@ -183,34 +226,9 @@ impl NotificationCenter {
         static SPOOL_LOCK: Mutex<()> = Mutex::new(());
         let _guard = SPOOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        if !is_regular_file(path) {
+        let Some(bytes) = claim_and_read_spool(path) else {
             return 0;
-        }
-
-        // Reserve a unique sibling so a rename cannot overwrite a stale spool.
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let temp = path.with_file_name(format!(
-            ".amede-spool-reading-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        if fs::File::create_new(&temp).is_err() {
-            return 0;
-        }
-
-        // Once claimed, writers can immediately start a fresh spool at `path`.
-        let mut bytes = Vec::new();
-        let result = fs::rename(path, &temp).and_then(|()| {
-            // The input may have changed between the initial check and rename.
-            if !is_regular_file(&temp) {
-                return Err(io::Error::other("expected a regular notification spool"));
-            }
-            fs::File::open(&temp)?.take(65_536).read_to_end(&mut bytes)
-        });
-        let _ = fs::remove_file(&temp);
-        if result.is_err() {
-            return 0;
-        }
+        };
 
         let mut added = 0;
         for (urgency, title, body) in String::from_utf8_lossy(&bytes)
@@ -224,8 +242,117 @@ impl NotificationCenter {
     }
 }
 
+const MAX_SPOOL_BYTES: u64 = 65_536;
+
+fn next_spool_seq() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+fn is_regular_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+#[cfg(unix)]
+fn same_regular_file(path: &Path, file: &fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(link_meta), Ok(file_meta)) = (fs::symlink_metadata(path), file.metadata()) else {
+        return false;
+    };
+    link_meta.is_file()
+        && file_meta.is_file()
+        && link_meta.dev() == file_meta.dev()
+        && link_meta.ino() == file_meta.ino()
+}
+
+/// Preserve a claimed spool file when reading fails without ever overwriting a
+/// newly published spool at `original`.
+fn preserve_failed_claim(claimed: &Path, original: &Path) {
+    // `hard_link` fails atomically if a fresh spool already exists at `original`.
+    if fs::hard_link(claimed, original).is_ok() {
+        let _ = fs::remove_file(claimed);
+        return;
+    }
+    let failed = original.with_file_name(format!(
+        ".amede-spool-failed-{}-{}",
+        std::process::id(),
+        next_spool_seq()
+    ));
+    if fs::hard_link(claimed, &failed).is_ok() {
+        let _ = fs::remove_file(claimed);
+    }
+}
+
+fn claim_and_read_spool(path: &Path) -> Option<Vec<u8>> {
+    if !is_regular_file(path) {
+        return None;
+    }
+
+    // Open and cooperatively lock BEFORE renaming so an unreadable file or an
+    // actively writing producer is left completely untouched.
+    let probe = fs::File::open(path).ok()?;
+    #[cfg(unix)]
+    {
+        if !same_regular_file(path, &probe) || probe.try_lock().is_err() {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if probe.try_lock_shared().is_err() {
+            return None;
+        }
+        // Release the handle before renaming on Windows to avoid sharing/delete-pending issues.
+        drop(probe);
+    }
+
+    // Reserve a unique sibling so rename cannot overwrite a stale claim.
+    let temp = path.with_file_name(format!(
+        ".amede-spool-reading-{}-{}",
+        std::process::id(),
+        next_spool_seq()
+    ));
+    if fs::File::create_new(&temp).is_err() {
+        return None;
+    }
+
+    if fs::rename(path, &temp).is_err() {
+        let _ = fs::remove_file(&temp);
+        return None;
+    }
+
+    let mut bytes = Vec::new();
+    #[cfg(unix)]
+    let read_result = {
+        if !same_regular_file(&temp, &probe) {
+            Err(io::Error::other("spool replaced before claim"))
+        } else {
+            (&probe).take(MAX_SPOOL_BYTES).read_to_end(&mut bytes)
+        }
+    };
+    #[cfg(not(unix))]
+    let read_result = if !is_regular_file(&temp) {
+        Err(io::Error::other("expected a regular notification spool"))
+    } else {
+        fs::File::open(&temp).and_then(|file| file.take(MAX_SPOOL_BYTES).read_to_end(&mut bytes))
+    };
+
+    match read_result {
+        Ok(_) => {
+            let _ = fs::remove_file(&temp);
+            Some(bytes)
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            drop(probe);
+            preserve_failed_claim(&temp, path);
+            None
+        }
+    }
 }
 
 fn spool_path_from(get: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
@@ -238,6 +365,18 @@ fn spool_path_from(get: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
         None => dir("HOME").or_else(|| dir("USERPROFILE"))?.join(".config"),
     };
     Some(config.join("amede").join("notify.spool"))
+}
+
+fn spool_dir_from(get: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    let dir = |key| get(key).filter(|path| !path.as_os_str().is_empty());
+    if let Some(runtime) = dir("XDG_RUNTIME_DIR") {
+        return Some(runtime.join("amede-notify.d"));
+    }
+    let config = match dir("XDG_CONFIG_HOME") {
+        Some(config) => config,
+        None => dir("HOME").or_else(|| dir("USERPROFILE"))?.join(".config"),
+    };
+    Some(config.join("amede").join("notify.d"))
 }
 
 fn sanitize(text: &str, limit: usize) -> String {
@@ -567,6 +706,14 @@ mod tests {
             NotificationCenter::default_spool_path(),
             spool_path_from(|key| std::env::var_os(key).map(PathBuf::from))
         );
+        assert_eq!(
+            NotificationCenter::default_spool_dir(),
+            spool_dir_from(|key| std::env::var_os(key).map(PathBuf::from))
+        );
+        assert_eq!(
+            spool_dir_from(|key| (key == "XDG_RUNTIME_DIR").then(|| PathBuf::from("rt"))),
+            Some(PathBuf::from("rt/amede-notify.d"))
+        );
     }
 
     struct TestDir(PathBuf);
@@ -693,6 +840,84 @@ mod tests {
         assert_eq!(
             close_button_rect(Rect::new(-8, 4, 150, 40)),
             Rect::new(112, 12, 22, 22)
+        );
+    }
+
+    #[test]
+    fn locked_spool_file_is_deferred_until_producer_unlocks() {
+        let dir = TestDir::new();
+        let path = dir.0.join("notify.spool");
+        let producer = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        producer.try_lock().unwrap();
+        std::io::Write::write_all(&mut &producer, b"normal|Locked|In progress\n").unwrap();
+
+        let mut center = NotificationCenter::new();
+        assert_eq!(center.poll_spool_file(&path, Instant::now()), 0);
+        assert!(path.exists());
+        assert!(center.is_empty());
+
+        drop(producer);
+        assert_eq!(center.poll_spool_file(&path, Instant::now()), 1);
+        assert_eq!(center.visible()[0].title, "Locked");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn spool_dir_consumes_visible_batches_in_order_and_ignores_dotfiles() {
+        let dir = TestDir::new();
+        fs::write(dir.0.join(".tmp-writing"), "normal|Hidden|Not ready\n").unwrap();
+        fs::write(dir.0.join("001.msg"), "low|First|Batch 1\n").unwrap();
+        fs::write(dir.0.join("002.msg"), "critical|Second|Batch 2\n").unwrap();
+
+        let mut center = NotificationCenter::new();
+        assert_eq!(center.poll_spool_dir(&dir.0, Instant::now()), 2);
+        let visible = center.visible();
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].title, "Second");
+        assert_eq!(visible[1].title, "First");
+        // Dotfile remains untouched until renamed to a visible filename.
+        assert!(dir.0.join(".tmp-writing").exists());
+        assert!(!dir.0.join("001.msg").exists());
+        assert!(!dir.0.join("002.msg").exists());
+    }
+
+    #[test]
+    fn preserve_failed_claim_restores_or_quarantines_without_clobbering() {
+        let dir = TestDir::new();
+        let original = dir.0.join("notify.spool");
+        let claimed = dir.0.join(".amede-spool-reading-test-1");
+        fs::write(&claimed, "Keep me\n").unwrap();
+
+        // When original does not exist, restore it atomically.
+        preserve_failed_claim(&claimed, &original);
+        assert!(!claimed.exists());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "Keep me\n");
+
+        // When a fresh original already exists, quarantine without clobbering it.
+        let claimed2 = dir.0.join(".amede-spool-reading-test-2");
+        fs::write(&claimed2, "Older failed batch\n").unwrap();
+        fs::write(&original, "Fresh batch\n").unwrap();
+        preserve_failed_claim(&claimed2, &original);
+        assert_eq!(fs::read_to_string(&original).unwrap(), "Fresh batch\n");
+        let quarantined: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".amede-spool-failed-")
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            fs::read_to_string(quarantined[0].path()).unwrap(),
+            "Older failed batch\n"
         );
     }
 }

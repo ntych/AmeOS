@@ -23,7 +23,6 @@ pub const DEFAULT_IDLE_DIM_SECS: u64 = 180;
 pub const DEFAULT_IDLE_LOCK_SECS: u64 = 300;
 pub const DEFAULT_OLED_BLANK_SECS: u64 = 60;
 pub const OLED_PIXEL_SHIFT_SECS: u64 = 30;
-#[cfg_attr(not(feature = "window"), allow(dead_code))]
 pub const MAX_PASSCODE_LEN: usize = 64;
 const HASH_ITERATIONS: u32 = 4096;
 #[cfg_attr(not(feature = "window"), allow(dead_code))]
@@ -129,6 +128,7 @@ pub struct LockScreen {
     locked: bool,
     locked_at: Option<Instant>,
     last_activity: Instant,
+    last_observed_idle: IdleState,
     policy: IdlePolicy,
     passcode_hash: Option<SaltedHash>,
     input: String,
@@ -141,12 +141,18 @@ pub struct LockScreen {
 }
 
 impl LockScreen {
-    pub fn new(now: Instant) -> Self {
-        let passcode_hash = load_passcode_hash();
+    pub fn new(now: Instant) -> Result<Self, String> {
+        let passcode_hash = load_passcode_hash()?;
         let policy = IdlePolicy::from_env();
         let user_label = detect_user_label();
         let tz_offset_secs = detect_tz_offset_secs();
-        Self::with_config(now, policy, passcode_hash, user_label, tz_offset_secs)
+        Ok(Self::with_config(
+            now,
+            policy,
+            passcode_hash,
+            user_label,
+            tz_offset_secs,
+        ))
     }
 
     pub fn with_config(
@@ -160,6 +166,7 @@ impl LockScreen {
             locked: false,
             locked_at: None,
             last_activity: now,
+            last_observed_idle: IdleState::Active,
             policy,
             passcode_hash,
             input: String::new(),
@@ -195,12 +202,36 @@ impl LockScreen {
         self.locked = true;
         self.locked_at = Some(now);
         self.last_activity = now;
+        self.last_observed_idle = IdleState::Locked;
         self.clear_input();
         self.status_message = None;
     }
 
-    pub fn record_activity(&mut self, now: Instant) {
+    /// Engage auto-lock immediately if the inactivity deadline has already
+    /// elapsed. Call this before resetting activity on queued input so delayed
+    /// events cannot cancel an overdue lock.
+    pub fn check_overdue_lock(&mut self, now: Instant) -> bool {
+        if !self.locked {
+            if let Some(lock_after) = self.policy.lock_after {
+                if now.saturating_duration_since(self.last_activity) >= lock_after {
+                    self.lock(now);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Record user activity and return `true` when the visual idle state
+    /// changed (for example, waking from `Dimmed` or `OledBlanked`).
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    pub fn record_activity(&mut self, theme: Theme, now: Instant) -> bool {
+        let before = self.idle_state(theme, now);
         self.last_activity = now;
+        let after = self.idle_state(theme, now);
+        let changed = before != after || self.last_observed_idle != after;
+        self.last_observed_idle = after;
+        changed
     }
 
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
@@ -209,6 +240,7 @@ impl LockScreen {
             return false;
         }
         self.last_activity = now;
+        self.last_observed_idle = IdleState::Locked;
         if !self.requires_passcode() || self.input.chars().count() >= MAX_PASSCODE_LEN {
             return false;
         }
@@ -223,6 +255,7 @@ impl LockScreen {
             return false;
         }
         self.last_activity = now;
+        self.last_observed_idle = IdleState::Locked;
         if self.input.pop().is_some() {
             self.status_message = None;
             true
@@ -242,6 +275,7 @@ impl LockScreen {
             if now < until {
                 let retry_after = until - now;
                 let secs = retry_after.as_secs().max(1);
+                self.last_observed_idle = IdleState::Locked;
                 self.status_message = Some(format!("Повторите через {secs} с"));
                 return UnlockResult::RateLimited { retry_after };
             }
@@ -257,11 +291,13 @@ impl LockScreen {
         if ok {
             self.locked = false;
             self.locked_at = None;
+            self.last_observed_idle = IdleState::Active;
             self.failed_attempts = 0;
             self.backoff_until = None;
             self.status_message = None;
             UnlockResult::Unlocked
         } else {
+            self.last_observed_idle = IdleState::Locked;
             self.failed_attempts = self.failed_attempts.saturating_add(1);
             if self.failed_attempts >= BACKOFF_THRESHOLD {
                 let shift = (self.failed_attempts - BACKOFF_THRESHOLD).min(4);
@@ -296,28 +332,29 @@ impl LockScreen {
         IdleState::Active
     }
 
-    /// Advance idle timers (auto-lock, backoff expiry). Returns `true` when
-    /// visible lock/idle state changed and a redraw is warranted.
+    /// Advance idle timers (auto-lock, dimming, OLED blanking, backoff expiry).
+    /// Returns `true` when the visible lock/idle state changed since the last
+    /// observation and a redraw is warranted.
     pub fn tick(&mut self, theme: Theme, now: Instant) -> bool {
-        let before_state = self.idle_state(theme, now);
-        let mut changed = false;
+        let mut changed = self.check_overdue_lock(now);
 
-        if !self.locked {
-            if let Some(lock_after) = self.policy.lock_after {
-                if now.saturating_duration_since(self.last_activity) >= lock_after {
-                    self.lock(now);
-                    return true;
+        if self.locked {
+            if let Some(until) = self.backoff_until {
+                if now >= until {
+                    self.backoff_until = None;
+                    self.status_message = None;
+                    changed = true;
                 }
-            }
-        } else if let Some(until) = self.backoff_until {
-            if now >= until {
-                self.backoff_until = None;
-                self.status_message = None;
-                changed = true;
             }
         }
 
-        changed || before_state != self.idle_state(theme, now)
+        let current = self.idle_state(theme, now);
+        if current != self.last_observed_idle {
+            self.last_observed_idle = current;
+            changed = true;
+        }
+
+        changed
     }
 
     /// Earliest instant at which lock/idle visual state can change, allowing
@@ -409,33 +446,21 @@ pub fn pixel_shift_offset(elapsed: Duration) -> (i32, i32) {
     PATTERN[step % PATTERN.len()]
 }
 
-/// Pure Gregorian date/time formatter: `(HH:MM, YYYY-MM-DD)`.
+/// Pure O(1) Gregorian date/time formatter: `(HH:MM, YYYY-MM-DD)`.
 pub fn format_clock(utc_secs: u64, tz_offset_secs: i64) -> (String, String) {
     let shifted = (utc_secs as i128 + i128::from(tz_offset_secs)).max(0) as u64;
-    let mut days = shifted / 86_400;
-    let mut year: u64 = 1970;
-    loop {
-        let diy = if is_leap_year(year) { 366 } else { 365 };
-        if days < diy {
-            break;
-        }
-        days -= diy;
-        year += 1;
-    }
-    let months: [u64; 12] = if is_leap_year(year) {
-        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    } else {
-        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    };
-    let mut month = 1u64;
-    let mut day = days + 1;
-    for (idx, &dim) in months.iter().enumerate() {
-        if day <= dim {
-            month = idx as u64 + 1;
-            break;
-        }
-        day -= dim;
-    }
+    // Civil date from days since Unix epoch (Howard Hinnant's algorithm).
+    let z = (shifted / 86_400) as i128 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i128::from(month <= 2);
+
     let sod = shifted % 86_400;
     let hour = sod / 3600;
     let minute = (sod % 3600) / 60;
@@ -445,8 +470,17 @@ pub fn format_clock(utc_secs: u64, tz_offset_secs: i64) -> (String, String) {
     )
 }
 
-fn is_leap_year(year: u64) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+pub fn validate_passcode(passcode: &str) -> Result<(), &'static str> {
+    if passcode.is_empty() {
+        return Err("passcode must not be empty");
+    }
+    if passcode.chars().count() > MAX_PASSCODE_LEN {
+        return Err("passcode exceeds maximum length of 64 characters");
+    }
+    if passcode.chars().any(char::is_control) {
+        return Err("passcode must not contain control characters");
+    }
+    Ok(())
 }
 
 pub fn default_hash_path() -> Option<PathBuf> {
@@ -464,32 +498,82 @@ pub fn default_hash_path() -> Option<PathBuf> {
     )
 }
 
-pub fn load_passcode_hash_from(path: &Path) -> Option<SaltedHash> {
-    let raw = fs::read_to_string(path).ok()?;
-    SaltedHash::parse(&raw)
+/// Load a persisted passcode hash from `path`.
+///
+/// Returns `Ok(None)` only when the file does not exist. Any I/O error or
+/// malformed contents fail closed with `Err(...)` so a broken configuration
+/// never silently downgrades to quick-unlock mode.
+pub fn load_passcode_hash_from(path: &Path) -> Result<Option<SaltedHash>, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => SaltedHash::parse(&raw)
+            .map(Some)
+            .ok_or_else(|| format!("invalid lock passcode hash in {}", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "cannot read lock passcode hash {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 #[allow(dead_code)]
 pub fn save_passcode_hash_to(path: &Path, hash: &SaltedHash) -> io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, format!("{}\n", hash.format()))
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    writeln!(file, "{}", hash.format())
 }
 
-fn load_passcode_hash() -> Option<SaltedHash> {
-    if let Ok(pass) = std::env::var("AMEDE_LOCK_PASSCODE") {
-        if !pass.is_empty() {
-            // Derive a deterministic non-zero salt per-process from system time.
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let salt = nanos.to_le_bytes();
-            return Some(SaltedHash::from_passcode(&pass, salt));
+fn generate_ephemeral_salt() -> [u8; 16] {
+    let mut entropy = Vec::with_capacity(64);
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut urandom) = fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 32];
+            if urandom.read_exact(&mut buf).is_ok() {
+                entropy.extend_from_slice(&buf);
+            }
         }
     }
-    let path = default_hash_path()?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    entropy.extend_from_slice(&nanos.to_le_bytes());
+    entropy.extend_from_slice(&std::process::id().to_le_bytes());
+    let stack_marker = 0u8;
+    entropy.extend_from_slice(&(&stack_marker as *const u8 as usize).to_le_bytes());
+    let digest = sha256(&entropy);
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&digest[..16]);
+    salt
+}
+
+fn load_passcode_hash() -> Result<Option<SaltedHash>, String> {
+    if let Some(raw) = std::env::var_os("AMEDE_LOCK_PASSCODE") {
+        let pass = raw
+            .into_string()
+            .map_err(|_| "AMEDE_LOCK_PASSCODE must be valid UTF-8".to_owned())?;
+        if !pass.is_empty() {
+            validate_passcode(&pass)
+                .map_err(|reason| format!("invalid AMEDE_LOCK_PASSCODE: {reason}"))?;
+            let salt = generate_ephemeral_salt();
+            return Ok(Some(SaltedHash::from_passcode(&pass, salt)));
+        }
+    }
+    let Some(path) = default_hash_path() else {
+        return Ok(None);
+    };
     load_passcode_hash_from(&path)
 }
 
@@ -752,26 +836,96 @@ mod tests {
         let mut screen = LockScreen::with_config(t0, policy, None, "umi".to_owned(), 0);
         assert_eq!(screen.idle_state(Theme::Oled, t0), IdleState::Active);
 
-        // At 60s -> dimmed (stronger on OLED than Sakura)
+        // At 60s -> dimmed (stronger on OLED than Sakura); tick MUST report change once
         let t_dim = t0 + Duration::from_secs(60);
         let oled_dim = screen.idle_state(Theme::Oled, t_dim);
         let sakura_dim = screen.idle_state(Theme::Sakura, t_dim);
         assert!(matches!(oled_dim, IdleState::Dimmed { opacity: 176 }));
         assert!(matches!(sakura_dim, IdleState::Dimmed { opacity: 112 }));
+        assert!(screen.tick(Theme::Oled, t_dim));
+        assert!(!screen.tick(Theme::Oled, t_dim + Duration::from_secs(1)));
 
-        // At 120s -> tick locks the screen automatically
-        let t_lock = t0 + Duration::from_secs(120);
+        // Activity wakes from Dimmed and reports a visual change
+        assert!(screen.record_activity(Theme::Oled, t_dim + Duration::from_secs(2)));
+        assert_eq!(
+            screen.idle_state(Theme::Oled, t_dim + Duration::from_secs(2)),
+            IdleState::Active
+        );
+        // Active -> Active activity does not force redundant redraw
+        assert!(!screen.record_activity(Theme::Oled, t_dim + Duration::from_secs(3)));
+
+        // At +120s from last activity -> tick locks the screen automatically
+        let t_lock = t_dim + Duration::from_secs(3 + 120);
         assert!(screen.tick(Theme::Oled, t_lock));
         assert!(screen.is_locked());
         assert_eq!(screen.idle_state(Theme::Oled, t_lock), IdleState::Locked);
 
-        // After 30s more idle while locked on OLED -> OledBlanked; on Sakura stays Locked
+        // After 30s more idle while locked on OLED -> tick reports transition to OledBlanked once
         let t_blank = t_lock + Duration::from_secs(30);
         assert_eq!(
             screen.idle_state(Theme::Oled, t_blank),
             IdleState::OledBlanked
         );
         assert_eq!(screen.idle_state(Theme::Sakura, t_blank), IdleState::Locked);
+        assert!(screen.tick(Theme::Oled, t_blank));
+        assert!(!screen.tick(Theme::Oled, t_blank + Duration::from_secs(1)));
+
+        // Activity wakes from OledBlanked back to Locked and reports change
+        assert!(screen.record_activity(Theme::Oled, t_blank + Duration::from_secs(2)));
+        assert_eq!(
+            screen.idle_state(Theme::Oled, t_blank + Duration::from_secs(2)),
+            IdleState::Locked
+        );
+    }
+
+    #[test]
+    fn overdue_auto_lock_triggers_before_activity() {
+        let t0 = Instant::now();
+        let policy = IdlePolicy {
+            dim_after: Some(Duration::from_secs(10)),
+            lock_after: Some(Duration::from_secs(20)),
+            oled_blank_after: Duration::from_secs(30),
+        };
+        let mut screen = LockScreen::with_config(t0, policy, None, "umi".to_owned(), 0);
+        assert!(!screen.check_overdue_lock(t0 + Duration::from_secs(19)));
+        assert!(screen.check_overdue_lock(t0 + Duration::from_secs(20)));
+        assert!(screen.is_locked());
+        // Already locked -> subsequent overdue checks return false
+        assert!(!screen.check_overdue_lock(t0 + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn passcode_validation_and_fail_closed_hash_loading() {
+        assert!(validate_passcode("ok 1234").is_ok());
+        assert!(validate_passcode(&"a".repeat(MAX_PASSCODE_LEN)).is_ok());
+        assert!(validate_passcode("").is_err());
+        assert!(validate_passcode(&"a".repeat(MAX_PASSCODE_LEN + 1)).is_err());
+        assert!(validate_passcode("bad\nline").is_err());
+        assert!(validate_passcode("bad\0nul").is_err());
+
+        let base = std::env::temp_dir().join(format!("amede-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Missing file -> Ok(None) (quick-lock mode)
+        let missing = base.join("missing.hash");
+        assert_eq!(load_passcode_hash_from(&missing), Ok(None));
+
+        // Corrupt / malformed file -> Err (fail closed)
+        let corrupt = base.join("corrupt.hash");
+        fs::write(&corrupt, "v1$truncated\n").unwrap();
+        assert!(load_passcode_hash_from(&corrupt).is_err());
+
+        // Directory instead of file -> Err (fail closed)
+        assert!(load_passcode_hash_from(&base).is_err());
+
+        // Valid saved hash -> Ok(Some(hash))
+        let valid = base.join("valid.hash");
+        let expected = SaltedHash::from_passcode("hello", [0x42; 16]);
+        save_passcode_hash_to(&valid, &expected).unwrap();
+        assert_eq!(load_passcode_hash_from(&valid), Ok(Some(expected)));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -788,6 +942,16 @@ mod tests {
 
     #[test]
     fn clock_formats_utc_and_offset_correctly() {
+        assert_eq!(
+            format_clock(0, 0),
+            ("00:00".to_owned(), "1970-01-01".to_owned())
+        );
+        // 2024-02-29 23:59:00 UTC (leap day)
+        let leap = 19_782 * 86_400 + 23 * 3600 + 59 * 60;
+        assert_eq!(
+            format_clock(leap, 0),
+            ("23:59".to_owned(), "2024-02-29".to_owned())
+        );
         // 2026-11-15 12:34:00 UTC -> 15:34 MSK (+10800s)
         let utc = 20_772 * 86_400 + 12 * 3600 + 34 * 60;
         assert_eq!(
