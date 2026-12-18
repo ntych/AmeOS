@@ -1,0 +1,273 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Safe ZFS Boot Environment (BE) snapshot, activation, rollback, and pruning
+# helper for AmeOS, wrapping FreeBSD's `bectl(8)`.
+#
+# Usage:
+#   ame-be [status | list | doctor]
+#   ame-be snapshot [NAME] [--activate] [--dry-run]
+#   ame-be activate NAME [--temp] [--dry-run]
+#   ame-be rollback [NAME] [--temp] [--dry-run]
+#   ame-be prune --keep N [--prefix PREFIX] [--dry-run]
+#
+# Options:
+#   --activate        Activate newly created snapshot BE for next boot
+#   --temp            Activate BE for the next boot only (`bectl activate -t`)
+#   --keep N          Number of most recent matching BEs to keep during prune (>= 1)
+#   --prefix PREFIX   Restrict `prune` to BE names starting with PREFIX
+#   --dry-run         Print planned `bectl` operations without changing anything
+#   -h, --help        Show this help
+set -eu
+export LC_ALL=C
+
+fail() { printf 'ame-be: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '3,/^set -eu/{ /^set -eu/d; s/^# \{0,1\}//; p; }' "$0"
+}
+
+bectl_bin=${AMEOS_BECTL_BIN:-bectl}
+loader_bin=${AMEOS_LOADER_BIN:-/usr/local/sbin/ame-loader}
+loader_rc=${AMEOS_LOADER_RC:-/etc/rc.d/ame-loader}
+
+command=
+target=
+activate_new=no
+temp_boot=no
+keep_count=
+prefix=
+dry_run=no
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --activate) activate_new=yes; shift ;;
+    --temp) temp_boot=yes; shift ;;
+    --dry-run) dry_run=yes; shift ;;
+    --keep|--prefix)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing value for $1"
+        case "$1" in
+        --keep) keep_count=$2 ;;
+        --prefix) prefix=$2 ;;
+        esac
+        shift 2
+        ;;
+    -h|--help) usage; exit 0 ;;
+    -*) fail "unknown option: $1" ;;
+    *)
+        if [ -z "$command" ]; then
+            command=$1
+        elif [ -z "$target" ]; then
+            target=$1
+        else
+            fail "unexpected argument: $1"
+        fi
+        shift
+        ;;
+    esac
+done
+
+[ -n "$command" ] || command=status
+
+validate_be_name() {
+    case "$1" in
+    ''|-*|*[!A-Za-z0-9._:+-]*|*..* ) return 1 ;;
+    esac
+    [ "${#1}" -le 64 ] || return 1
+    return 0
+}
+
+require_bectl() {
+    command -v "$bectl_bin" >/dev/null 2>&1 || fail "bectl not found ($bectl_bin); ZFS Boot Environments require FreeBSD"
+}
+
+# Fetch machine-readable BE list (`name\tactive\tmount\tspace\tcreated`).
+fetch_be_list() {
+    require_bectl
+    "$bectl_bin" list -H
+}
+
+be_exists() {
+    be_list=$1
+    want=$2
+    printf '%s\n' "$be_list" | awk -F '\t' -v w="$want" '$1 == w { found = 1; exit } END { exit !found }'
+}
+
+be_active_flags() {
+    be_list=$1
+    want=$2
+    printf '%s\n' "$be_list" | awk -F '\t' -v w="$want" '$1 == w { print $2; exit }'
+}
+
+case "$command" in
+status)
+    [ -z "$target" ] || fail 'status takes no positional arguments'
+    be_list=$(fetch_be_list)
+    printf '%s\n' "$be_list" | awk -F '\t' '
+        NF >= 2 {
+            total++
+            if (index($2, "N")) current = $1
+            if (index($2, "R")) reboot = $1
+            if (index($2, "T")) temp = $1
+        }
+        END {
+            printf "active_now=%s\n", (current != "" ? current : "unknown")
+            printf "active_reboot=%s\n", (reboot != "" ? reboot : "unknown")
+            printf "active_temp=%s\n", (temp != "" ? temp : "none")
+            printf "total=%d\n", total
+        }'
+    ;;
+
+list)
+    [ -z "$target" ] || fail 'list takes no positional arguments'
+    require_bectl
+    "$bectl_bin" list
+    ;;
+
+doctor)
+    [ -z "$target" ] || fail 'doctor takes no positional arguments'
+    if command -v "$bectl_bin" >/dev/null 2>&1; then
+        if "$bectl_bin" check >/dev/null 2>&1; then
+            printf 'bectl=ok\n'
+        else
+            printf 'bectl=unsupported (root filesystem is not a ZFS Boot Environment)\n'
+        fi
+    else
+        printf 'bectl=missing\n'
+    fi
+    if [ -x "$loader_bin" ]; then
+        printf 'ame_loader_bin=present (%s)\n' "$loader_bin"
+    else
+        printf 'ame_loader_bin=missing (%s)\n' "$loader_bin"
+    fi
+    if [ -f "$loader_rc" ]; then
+        printf 'ame_loader_rc=present (%s)\n' "$loader_rc"
+    else
+        printf 'ame_loader_rc=missing (%s)\n' "$loader_rc"
+    fi
+    ;;
+
+snapshot)
+    if [ -z "$target" ]; then
+        target="ameos-$(date -u +%Y%m%d-%H%M%S)"
+    fi
+    validate_be_name "$target" || fail "invalid boot environment name: $target"
+    be_list=$(fetch_be_list)
+    if be_exists "$be_list" "$target"; then
+        fail "boot environment already exists: $target"
+    fi
+    if [ "$dry_run" = yes ]; then
+        printf 'ame-be: would run: %s create %s\n' "$bectl_bin" "$target"
+        if [ "$activate_new" = yes ]; then
+            printf 'ame-be: would run: %s activate %s\n' "$bectl_bin" "$target"
+        fi
+        exit 0
+    fi
+    "$bectl_bin" create "$target"
+    printf 'ame-be: created boot environment %s\n' "$target"
+    if [ "$activate_new" = yes ]; then
+        "$bectl_bin" activate "$target"
+        printf 'ame-be: activated %s for next boot\n' "$target"
+    fi
+    ;;
+
+activate)
+    [ -n "$target" ] || fail 'activate requires a boot environment NAME'
+    validate_be_name "$target" || fail "invalid boot environment name: $target"
+    be_list=$(fetch_be_list)
+    be_exists "$be_list" "$target" || fail "boot environment not found: $target"
+    if [ "$dry_run" = yes ]; then
+        if [ "$temp_boot" = yes ]; then
+            printf 'ame-be: would run: %s activate -t %s\n' "$bectl_bin" "$target"
+        else
+            printf 'ame-be: would run: %s activate %s\n' "$bectl_bin" "$target"
+        fi
+        exit 0
+    fi
+    if [ "$temp_boot" = yes ]; then
+        "$bectl_bin" activate -t "$target"
+        printf 'ame-be: activated %s for next boot only (-t)\n' "$target"
+    else
+        "$bectl_bin" activate "$target"
+        printf 'ame-be: activated %s for next boot\n' "$target"
+    fi
+    ;;
+
+rollback)
+    be_list=$(fetch_be_list)
+    if [ -n "$target" ]; then
+        validate_be_name "$target" || fail "invalid boot environment name: $target"
+        be_exists "$be_list" "$target" || fail "boot environment not found: $target"
+        chosen=$target
+    else
+        # Pick the newest boot environment that is not active now (N) and not
+        # already scheduled for next boot (R/T).
+        chosen=$(printf '%s\n' "$be_list" | awk -F '\t' '
+            NF >= 5 {
+                if (index($2, "N") || index($2, "R") || index($2, "T")) next
+                if (best == "" || $5 >= best_ts) {
+                    best = $1
+                    best_ts = $5
+                }
+            }
+            END { print best }')
+        [ -n "$chosen" ] || fail 'no inactive boot environment available for rollback'
+    fi
+    if [ "$dry_run" = yes ]; then
+        if [ "$temp_boot" = yes ]; then
+            printf 'ame-be: would rollback (next boot only): %s activate -t %s\n' "$bectl_bin" "$chosen"
+        else
+            printf 'ame-be: would rollback: %s activate %s\n' "$bectl_bin" "$chosen"
+        fi
+        exit 0
+    fi
+    if [ "$temp_boot" = yes ]; then
+        "$bectl_bin" activate -t "$chosen"
+        printf 'ame-be: scheduled one-time rollback to %s (reboot to apply)\n' "$chosen"
+    else
+        "$bectl_bin" activate "$chosen"
+        printf 'ame-be: rolled back next-boot environment to %s (reboot to apply)\n' "$chosen"
+    fi
+    ;;
+
+prune)
+    [ -z "$target" ] || fail 'prune takes no positional arguments (use --keep N [--prefix PREFIX])'
+    case "$keep_count" in
+    ''|0|0*|*[!0-9]*) fail '--keep must be a positive integer (>= 1)' ;;
+    esac
+    if [ -n "$prefix" ]; then
+        validate_be_name "$prefix" || fail "invalid --prefix: $prefix"
+    fi
+    be_list=$(fetch_be_list)
+    # Sort matching BEs newest-first by creation timestamp ($5), keep the top
+    # keep_count, and ALWAYS protect any BE marked N, R, or T.
+    victims=$(printf '%s\n' "$be_list" | awk -F '\t' -v pfx="$prefix" '
+        NF >= 5 {
+            if (pfx != "" && index($1, pfx) != 1) next
+            printf "%s\t%s\t%s\n", $5, $2, $1
+        }' | sort -r | awk -F '\t' -v keep="$keep_count" '
+        {
+            count++
+            if (count <= keep) next
+            if (index($2, "N") || index($2, "R") || index($2, "T")) next
+            print $3
+        }')
+    if [ -z "$victims" ]; then
+        printf 'ame-be: nothing to prune\n'
+        exit 0
+    fi
+    printf '%s\n' "$victims" | while IFS= read -r victim; do
+        [ -n "$victim" ] || continue
+        validate_be_name "$victim" || fail "refusing to destroy unsafe BE name: $victim"
+        if [ "$dry_run" = yes ]; then
+            printf 'ame-be: would destroy: %s destroy -o %s\n' "$bectl_bin" "$victim"
+        else
+            "$bectl_bin" destroy -o "$victim"
+            printf 'ame-be: destroyed %s\n' "$victim"
+        fi
+    done
+    ;;
+
+*)
+    fail "unknown command: $command (see --help)"
+    ;;
+esac
