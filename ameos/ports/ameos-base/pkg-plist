@@ -1,0 +1,4 @@
+@(root,wheel,0755) sbin/ame-be
+@(root,wheel,0755) bin/ame-net
+@(root,wheel,0755) bin/ame-update
+@(root,wheel,0755) bin/ameos-hw-report

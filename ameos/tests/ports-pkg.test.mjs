@@ -41,7 +41,7 @@ function check(name, fn) {
 }
 
 try {
-  check('POSIX syntax, LF endings, --plan, and --validate pass for all 3 recipes', () => {
+  check('POSIX syntax, LF endings, --plan, and --validate pass for all 4 recipes', () => {
     assert.equal(run(['-n', script]).status, 0);
     assert.doesNotMatch(fs.readFileSync(scriptPath, 'utf8'), /\r/);
 
@@ -49,17 +49,19 @@ try {
     assert.equal(plan.status, 0, plan.stderr);
     assert.match(plan.stdout, /Version:\s+0\.3\.dev/);
     assert.match(plan.stdout, /ameos-themes \(3 files\)/);
+    assert.match(plan.stdout, /ameos-base \(4 files\)/);
     assert.match(plan.stdout, /ameos-loader \(2 files\)/);
     assert.match(plan.stdout, /ameos-desktop \(10 files\)/);
 
     const val = run([script, '--validate']);
     assert.equal(val.status, 0, val.stderr);
     assert.match(val.stdout, /valid recipe: ameos-themes/);
+    assert.match(val.stdout, /valid recipe: ameos-base/);
     assert.match(val.stdout, /valid recipe: ameos-loader/);
     assert.match(val.stdout, /valid recipe: ameos-desktop/);
   });
 
-  check('--stage-only stages all 3 packages with rendered +MANIFEST and verified plist files', () => {
+  check('--stage-only stages all 4 packages with rendered +MANIFEST and verified plist files', () => {
     const out = path.join(temp, 'stage-out');
     const fakeLoader = path.join(temp, 'fake-ame-loader');
     const fakeAmede = path.join(temp, 'fake-amede');
@@ -74,11 +76,25 @@ try {
     ]);
     assert.equal(r.status, 0, r.stderr);
 
-    for (const pkg of ['ameos-themes', 'ameos-loader', 'ameos-desktop']) {
+    for (const pkg of ['ameos-themes', 'ameos-base', 'ameos-loader', 'ameos-desktop']) {
       const m = fs.readFileSync(path.join(out, `stage/${pkg}/+MANIFEST`), 'utf8');
       assert.match(m, /version: "0\.3\.1"/);
       assert.doesNotMatch(m, /@[A-Z0-9_]+@/);
     }
+    assert.equal(
+      Buffer.compare(
+        fs.readFileSync(path.join(out, 'stage/ameos-base/root/usr/local/bin/ame-update')),
+        fs.readFileSync(path.join(source, 'scripts/ame-update')),
+      ),
+      0,
+    );
+    assert.equal(
+      Buffer.compare(
+        fs.readFileSync(path.join(out, 'stage/ameos-base/root/usr/local/sbin/ame-be')),
+        fs.readFileSync(path.join(source, 'scripts/ame-be')),
+      ),
+      0,
+    );
     assert.equal(
       fs.readFileSync(path.join(out, 'stage/ameos-loader/root/usr/local/sbin/ame-loader'), 'utf8'),
       'ELF-LOADER-STUB',
@@ -118,11 +134,12 @@ try {
     assert.equal(r.status, 0, r.stderr);
 
     const lines = fs.readFileSync(pkgLog, 'utf8').trim().split(/\r?\n/);
-    assert.equal(lines.length, 4);
+    assert.equal(lines.length, 5);
     assert.match(lines[0], /^create -M .*ameos-themes\/\+MANIFEST -p .* -r .* -o .*\/packages$/);
-    assert.match(lines[1], /^create -M .*ameos-loader\/\+MANIFEST -p .* -r .* -o .*\/packages$/);
-    assert.match(lines[2], /^create -M .*ameos-desktop\/\+MANIFEST -p .* -r .* -o .*\/packages$/);
-    assert.match(lines[3], /^repo .*\/packages .*repo\.key$/);
+    assert.match(lines[1], /^create -M .*ameos-base\/\+MANIFEST -p .* -r .* -o .*\/packages$/);
+    assert.match(lines[2], /^create -M .*ameos-loader\/\+MANIFEST -p .* -r .* -o .*\/packages$/);
+    assert.match(lines[3], /^create -M .*ameos-desktop\/\+MANIFEST -p .* -r .* -o .*\/packages$/);
+    assert.match(lines[4], /^repo .*\/packages .*repo\.key$/);
   });
 
   check('rejects invalid versions, unknown packages, missing --outdir, and missing binaries', () => {

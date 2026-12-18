@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause
 # Validate, stage, and build native FreeBSD `.pkg` packages for AmeOS components
-# (`ameos-themes`, `ameos-loader`, `ameos-desktop`) using `pkg create`.
+# (`ameos-themes`, `ameos-base`, `ameos-loader`, `ameos-desktop`) using `pkg create`.
 #
 # Usage:
 #   sh ameos/ports/build-pkgs.sh [--plan | --validate | --stage-only | --build]
@@ -16,7 +16,7 @@
 #
 # Options:
 #   --outdir DIR       Output directory for staged trees and `.pkg` archives.
-#   --packages LIST    Comma-separated subset: ameos-themes,ameos-loader,ameos-desktop.
+#   --packages LIST    Comma-separated subset: ameos-themes,ameos-base,ameos-loader,ameos-desktop.
 #   --version VER      Override package version (no '-' allowed; default derived from profile).
 #   --abi ABI          Override FreeBSD pkg ABI (default: PKG_ABI from desktop-amd64.conf).
 #   --loader-bin PATH  Path to compiled `ame-loader` binary.
@@ -52,7 +52,7 @@ default_abi="${PKG_ABI:-FreeBSD:16:amd64}"
 
 mode=plan
 outdir=
-pkg_list=ameos-themes,ameos-loader,ameos-desktop
+pkg_list=ameos-themes,ameos-base,ameos-loader,ameos-desktop
 pkg_version=$default_version
 pkg_abi=$default_abi
 loader_bin=
@@ -101,8 +101,8 @@ old_ifs=$IFS
 IFS=,
 for pkg in $pkg_list; do
     case "$pkg" in
-    ameos-themes|ameos-loader|ameos-desktop) ;;
-    *) IFS=$old_ifs; fail "unknown package: $pkg (expected ameos-themes, ameos-loader, ameos-desktop)" ;;
+    ameos-themes|ameos-base|ameos-loader|ameos-desktop) ;;
+    *) IFS=$old_ifs; fail "unknown package: $pkg (expected ameos-themes, ameos-base, ameos-loader, ameos-desktop)" ;;
     esac
     case " $selected_pkgs " in
     *" $pkg "*) continue ;;
@@ -151,6 +151,15 @@ validate_recipe() {
     ameos-themes)
         for t in amaterasu sakura oled; do
             [ -f "$root/ameos/themes/$t.theme" ] || fail "missing canonical theme: ameos/themes/$t.theme"
+        done
+        ;;
+    ameos-base)
+        for rel in \
+            ameos/overlay/usr/local/sbin/ame-be \
+            ameos/overlay/usr/local/bin/ame-net \
+            ameos/overlay/usr/local/bin/ame-update \
+            ameos/overlay/usr/local/bin/ameos-hw-report; do
+            [ -f "$root/$rel" ] || fail "missing base asset: $rel"
         done
         ;;
     ameos-loader)
@@ -206,6 +215,14 @@ stage_package() {
         for t in amaterasu sakura oled; do
             install_file "$root/ameos/themes/$t.theme" \
                 "$stage_root/usr/local/share/ameos/themes/$t.theme" 644
+        done
+        ;;
+    ameos-base)
+        install_file "$root/ameos/overlay/usr/local/sbin/ame-be" \
+            "$stage_root/usr/local/sbin/ame-be" 755
+        for tool in ame-net ame-update ameos-hw-report; do
+            install_file "$root/ameos/overlay/usr/local/bin/$tool" \
+                "$stage_root/usr/local/bin/$tool" 755
         done
         ;;
     ameos-loader)
