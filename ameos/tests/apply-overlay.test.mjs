@@ -81,7 +81,9 @@ try {
   write('ameos/overlay/usr/local/bin/ame-notify', '#!/bin/sh\nexit 0\n');
   write('ameos/overlay/usr/local/bin/ame-theme', '#!/bin/sh\nexit 0\n');
   write('ameos/overlay/usr/local/bin/ame-locale', '#!/bin/sh\nexit 0\n');
+  write('ameos/overlay/usr/local/bin/ame-display', '#!/bin/sh\nexit 0\n');
   write('ameos/overlay/usr/local/bin/ameos-setup-user', '#!/bin/sh\nexit 0\n');
+  write('ameos/overlay/usr/local/bin/ame-net', '#!/bin/sh\nexit 0\n');
   write('ameos/overlay/usr/local/bin/ameos-hw-report', '#!/bin/sh\nexit 0\n');
   write('ameos/overlay/usr/local/sbin/ame-be', '#!/bin/sh\nexit 0\n');
   write('ameos/overlay/usr/local/share/ameos/themes/amaterasu.theme', 'id=amaterasu\n');
@@ -148,11 +150,13 @@ try {
     assert.doesNotMatch(result.stdout, /ame-notify/);
     assert.doesNotMatch(result.stdout, /ame-theme/);
     assert.doesNotMatch(result.stdout, /ame-locale/);
+    assert.doesNotMatch(result.stdout, /ame-display/);
     assert.doesNotMatch(result.stdout, /ameos-setup-user/);
     assert.doesNotMatch(result.stdout, /amaterasu\.theme/);
     assert.doesNotMatch(result.stdout, /amede\.desktop/);
     // Console-applicable helpers ARE included on console profiles
     assert.match(result.stdout, /would install.*ame-be/);
+    assert.match(result.stdout, /would install.*ame-net/);
     assert.match(result.stdout, /would install.*ameos-hw-report/);
     // No files should have been written
     assert.equal(fs.readdirSync(d).length, 0);
@@ -179,7 +183,9 @@ try {
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-notify')), false);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-theme')), false);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-locale')), false);
+    assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-display')), false);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ameos-setup-user')), false);
+    assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-net')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ameos-hw-report')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/sbin/ame-be')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/share/ameos/themes/amaterasu.theme')), false);
@@ -207,7 +213,9 @@ try {
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-notify')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-theme')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-locale')), true);
+    assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-display')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ameos-setup-user')), true);
+    assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-net')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ameos-hw-report')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/sbin/ame-be')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/share/ameos/themes/amaterasu.theme')), true);

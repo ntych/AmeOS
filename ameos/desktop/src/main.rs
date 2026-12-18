@@ -34,6 +34,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut preview_notify = false;
     let mut preview_locked = false;
     let mut preview_power = false;
+    let mut preview_control = false;
     let mut set_passcode = false;
     let mut clear_passcode = false;
     let mut sync_theme = false;
@@ -54,12 +55,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some("--preview-notify") => preview_notify = true,
             Some("--preview-locked") => preview_locked = true,
             Some("--preview-power") => preview_power = true,
+            Some("--preview-control") => preview_control = true,
             Some("--set-passcode") => set_passcode = true,
             Some("--clear-passcode") => clear_passcode = true,
             Some("--sync-theme") => sync_theme = true,
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: amede [--theme amaterasu|sakura|oled] [--preview PATH.png] [--preview-notify] [--preview-locked] [--preview-power]\n       amede [--theme amaterasu|sakura|oled] --sync-theme\n       amede --set-passcode | --clear-passcode"
+                    "Usage: amede [--theme amaterasu|sakura|oled] [--preview PATH.png] [--preview-notify] [--preview-locked] [--preview-power] [--preview-control]\n       amede [--theme amaterasu|sakura|oled] --sync-theme\n       amede --set-passcode | --clear-passcode"
                 );
                 return Ok(());
             }
@@ -69,13 +71,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     if set_passcode && clear_passcode {
         return Err("--set-passcode and --clear-passcode are mutually exclusive".into());
     }
+    if preview_power && preview_control {
+        return Err("--preview-power and --preview-control are mutually exclusive".into());
+    }
     if sync_theme
         && (set_passcode
             || clear_passcode
             || preview.is_some()
             || preview_notify
             || preview_locked
-            || preview_power)
+            || preview_power
+            || preview_control)
     {
         return Err("--sync-theme cannot be combined with passcode or preview flags".into());
     }
@@ -115,6 +121,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     if preview_power {
         scene.status.current = SystemStatus::sample(now);
         scene.power_menu = true;
+    }
+    if preview_control {
+        scene.status.current = SystemStatus::sample(now);
+        scene.control_center = true;
     }
     if preview_locked {
         scene.lock.lock(now);

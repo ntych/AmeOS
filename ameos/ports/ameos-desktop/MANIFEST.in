@@ -13,6 +13,7 @@ categories: ["x11"]
 deps: {
   ameos-themes: { origin: "x11-themes/ameos-themes", version: "@PKG_VERSION@" }
   wayfire: { origin: "x11-wm/wayfire", version: "0" }
+  wlr-randr: { origin: "x11/wlr-randr", version: "0" }
   foot: { origin: "x11/foot", version: "0" }
   seatd: { origin: "sysutils/seatd", version: "0" }
   dejavu: { origin: "x11-fonts/dejavu", version: "0" }

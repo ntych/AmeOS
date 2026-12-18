@@ -139,8 +139,20 @@ impl Desktop {
                 self.scene.close_popups();
                 self.scene.power_menu = open;
             }
-            Some(Action::ToggleMute) => {
+            Some(Action::ControlCenter) => {
+                let open = !self.scene.control_center;
                 self.scene.close_popups();
+                self.scene.control_center = open;
+            }
+            Some(Action::VolumeDown) => {
+                self.handle_volume_step(-5, now);
+                return;
+            }
+            Some(Action::VolumeUp) => {
+                self.handle_volume_step(5, now);
+                return;
+            }
+            Some(Action::ToggleMute) => {
                 let device = self
                     .scene
                     .status
@@ -210,7 +222,7 @@ impl Desktop {
             }
             Some(Action::UnlockButton) => {}
             None => {
-                if self.scene.launcher || self.scene.power_menu {
+                if self.scene.launcher || self.scene.power_menu || self.scene.control_center {
                     self.scene.close_popups();
                     self.request_redraw();
                 }
@@ -268,8 +280,9 @@ impl Desktop {
     }
 
     fn handle_escape(&mut self) {
-        if self.scene.power_menu {
+        if self.scene.power_menu || self.scene.control_center {
             self.scene.power_menu = false;
+            self.scene.control_center = false;
             self.scene.pending_power = None;
             self.request_redraw();
         } else if self.scene.launcher {
@@ -486,6 +499,9 @@ impl ApplicationHandler for Desktop {
                                 self.activate(Some(Action::Theme(Theme::Oled)), now)
                             }
                             Key::Character("t" | "T") => self.activate(Some(Action::Terminal), now),
+                            Key::Character("c" | "C") => {
+                                self.activate(Some(Action::ControlCenter), now)
+                            }
                             Key::Character("l" | "L") => self.activate(Some(Action::Lock), now),
                             Key::Character("d" | "D") => {
                                 self.activate(Some(Action::ToggleDnd), now)

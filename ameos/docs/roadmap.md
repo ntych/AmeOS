@@ -43,7 +43,7 @@
 - [x] Документация: этапы и решения Wayfire-интеграции (см. [stage3-wayfire.md](stage3-wayfire.md)).
 - [x] Сохранение выбранной темы между запусками (`$XDG_CONFIG_HOME/amede/theme`).
 - [x] Валидируемый манифест пакетов `desktop-amd64.pkglist` и установщик `install-desktop-packages.sh`.
-- [ ] Проверить на Xvfb (виртуальный X11 для CI/ВМ) и физ хостах с GPU.
+- [x] Проверить на Xvfb (автоматический CI job `amede-xvfb-smoke` в `ameos-checks.yml`); проверка на физических хостах с GPU — по [руководству валидации](hardware-validation-guide.md).
 - [x] Системные уведомления и блокировка экрана (очередь/срочность/DND/spool в `notifications.rs`, экран блокировки, SHA-256 код доступа и OLED-защита от выгорания в `lock.rs`).
 - [x] Автоматическое включение пакетов в desktop-образ (`stage-desktop-packages.sh`, интеграция в `build-release.sh` с встраиванием офлайн-репозитория и `bsdinstall` hook `local.post-configure` в `disc1.iso`/`memstick.img`, поддержка `--packages-dir`, `--no-stage-packages` и `--with-rust-bins`).
 
@@ -58,7 +58,8 @@
 - [x] Мастер первичной настройки пользователя `ameos-setup-user` (группа `video` для DRM/Wayfire, тема, раскладка, код блокировки).
 - [x] Нативные рецепты FreeBSD `.pkg` (`ameos/ports/build-pkgs.sh` для `ameos-themes`, `ameos-loader`, `ameos-desktop`).
 - [x] Подпись контрольных сумм релизов через `signify(1)` (`sign-release.sh` + `--sign-key` в `build-release.sh`), помощник ZFS Boot Environment `ame-be` и сборщик отчётов оборудования `ameos-hw-report`.
-- [ ] Проверка сна/возобновления, мультимониторности, дробного масштаба и публикация матрицы проверенного физического оборудования.
+- [x] Центр управления `AmeDE` (регулировка громкости, шкала ОЗУ, аптайм, быстрые действия) + утилиты `ame-display` (мультимониторность/дробный масштаб) и `ame-net` (FreeBSD Wi-Fi/DHCP/DNS).
+- [ ] Проверка сна/возобновления и публикация матрицы проверенного физического оборудования (см. [руководство](hardware-validation-guide.md)).
 
 Критерий: опубликована матрица проверенного оборудования и воспроизводимый
 протокол установки, обновления и отката. Даты релизов пока не назначены.

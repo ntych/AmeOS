@@ -27,6 +27,7 @@ and filters desktop-only files based on the selected build profile.
 | `etc/rc.conf.local` | All | Default AmeOS rc settings (`hostname`, `zfs_enable`, optional `ame_loader_*`) |
 | `etc/rc.d/ame-loader` | All | `rc.d` service script for the interactive `ame-loader` boot menu |
 | `usr/local/sbin/ame-be` | All | Safe ZFS Boot Environment snapshot/rollback/prune wrapper around `bectl(8)` (kept identical to `ameos/scripts/ame-be`) |
+| `usr/local/bin/ame-net` | All | FreeBSD network, DHCP, DNS, and safe `wpa_supplicant` Wi-Fi CLI (kept identical to `ameos/scripts/ame-net`) |
 | `usr/local/bin/ameos-hw-report` | All | Redacted Markdown hardware validation report collector (kept identical to `ameos/scripts/ameos-hw-report`) |
 | `usr/local/sbin/ame-loader` | Built separately | **Not stored in git**: compile & install on FreeBSD via `sh ameos/scripts/build-loader.sh --destdir <root>` |
 | `etc/pkg/AmeOS.conf` | `WITH_PACKAGES=yes` only | Official FreeBSD `pkg` repository configuration for desktop profiles |
@@ -36,6 +37,7 @@ and filters desktop-only files based on the selected build profile.
 | `usr/local/bin/ame-notify` | `WITH_PACKAGES=yes` only | Atomic CLI notifier for AmeDE's `amede-notify.d/` drop-in spool (kept identical to `ameos/scripts/ame-notify`) |
 | `usr/local/bin/ame-theme` | `WITH_PACKAGES=yes` only | Theme switcher and `AmeDE`/`foot`/`Wayfire` synchronizer (kept identical to `ameos/scripts/ame-theme`) |
 | `usr/local/bin/ame-locale` | `WITH_PACKAGES=yes` only | RU/EN/JA locale, Wayfire keyboard layout, and Fcitx5 IME manager (kept identical to `ameos/scripts/ame-locale`) |
+| `usr/local/bin/ame-display` | `WITH_PACKAGES=yes` only | Wayfire monitor, multi-output layout, and fractional HiDPI scale CLI (kept identical to `ameos/scripts/ame-display`) |
 | `usr/local/bin/ameos-setup-user` | `WITH_PACKAGES=yes` only | First-run desktop user onboarding wizard (`video` group, theme, locale, passcode; kept identical to `ameos/scripts/ameos-setup-user`) |
 | `usr/local/share/ameos/themes/*.theme` | `WITH_PACKAGES=yes` only | Unified AmeOS theme token files (`amaterasu`, `sakura`, `oled`, kept identical to `ameos/themes/*.theme`) |
 | `usr/local/share/wayland-sessions/amede.desktop` | `WITH_PACKAGES=yes` only | XDG Wayland session entry for display managers |

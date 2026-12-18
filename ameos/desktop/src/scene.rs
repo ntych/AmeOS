@@ -5,7 +5,7 @@ use crate::{
     config,
     lock::{IdleState, LockScreen},
     notifications::{close_button_rect, toast_rect, NotificationCenter, Urgency},
-    status::{StatusPoller, SystemStatus},
+    status::{format_uptime, StatusPoller, SystemStatus},
 };
 use ame_gfx::{Canvas, Color, Rect};
 use fontdue::{Font, FontSettings};
@@ -41,6 +41,9 @@ pub enum Action {
     TestNotification,
     ToggleDnd,
     Lock,
+    ControlCenter,
+    VolumeDown,
+    VolumeUp,
     ToggleMute,
     PowerMenu,
     SessionLogout,
@@ -115,6 +118,45 @@ impl Layout {
         Rect::new(r.x + 10, r.y + 38 + index * 43, r.width - 20, 38)
     }
 
+    fn control_center(self) -> Rect {
+        Rect::new(self.width - 434, 74, 340, 290)
+    }
+
+    fn cc_audio_card(self) -> Rect {
+        let r = self.control_center();
+        Rect::new(r.x + 12, r.y + 40, r.width - 24, 76)
+    }
+
+    fn cc_vol_down(self) -> Rect {
+        let c = self.cc_audio_card();
+        Rect::new(c.x + 12, c.y + 44, 88, 24)
+    }
+
+    fn cc_vol_mute(self) -> Rect {
+        let c = self.cc_audio_card();
+        Rect::new(c.x + 108, c.y + 44, 100, 24)
+    }
+
+    fn cc_vol_up(self) -> Rect {
+        let c = self.cc_audio_card();
+        Rect::new(c.x + 216, c.y + 44, 88, 24)
+    }
+
+    fn cc_system_card(self) -> Rect {
+        let r = self.control_center();
+        Rect::new(r.x + 12, r.y + 126, r.width - 24, 102)
+    }
+
+    fn cc_dnd_button(self) -> Rect {
+        let r = self.control_center();
+        Rect::new(r.x + 12, r.y + 240, 152, 36)
+    }
+
+    fn cc_terminal_button(self) -> Rect {
+        let r = self.control_center();
+        Rect::new(r.x + 176, r.y + 240, 152, 36)
+    }
+
     fn dock_button(self, index: i32) -> Rect {
         Rect::new(
             self.width / 2 - 159 + index * 158,
@@ -165,6 +207,23 @@ impl Layout {
                 .then_some(Action::UnlockButton);
         }
 
+        // Control Center dropdown is painted above the power menu, notifications,
+        // and desktop chrome, so hit-testing checks it first to match visual z-order.
+        if scene.control_center && self.rect(self.control_center()).contains(px, py) {
+            for (rect, action) in [
+                (self.cc_vol_down(), Action::VolumeDown),
+                (self.cc_vol_mute(), Action::ToggleMute),
+                (self.cc_vol_up(), Action::VolumeUp),
+                (self.cc_dnd_button(), Action::ToggleDnd),
+                (self.cc_terminal_button(), Action::Terminal),
+            ] {
+                if self.rect(rect).contains(px, py) {
+                    return Some(action);
+                }
+            }
+            return Some(Action::PopupSurface);
+        }
+
         // Power & session dropdown sits above notifications and desktop chrome.
         // Consume every hit inside its bounding rectangle so clicks on the
         // header, padding, or row gaps never dismiss a toast underneath.
@@ -200,9 +259,8 @@ impl Layout {
         if self.rect(self.dnd_button()).contains(px, py) {
             return Some(Action::ToggleDnd);
         }
-        if scene.status.current.audio.is_some() && self.rect(self.status_button()).contains(px, py)
-        {
-            return Some(Action::ToggleMute);
+        if self.rect(self.status_button()).contains(px, py) {
+            return Some(Action::ControlCenter);
         }
         for (index, theme) in Theme::ALL.into_iter().enumerate() {
             if self.rect(self.theme_button(index)).contains(px, py) {
@@ -235,6 +293,7 @@ pub struct Scene {
     pub theme: Theme,
     pub launcher: bool,
     pub power_menu: bool,
+    pub control_center: bool,
     pub pending_power: Option<PowerAction>,
     pub notifications: NotificationCenter,
     pub lock: LockScreen,
@@ -260,6 +319,7 @@ impl Scene {
             theme,
             launcher: false,
             power_menu: false,
+            control_center: false,
             pending_power: None,
             notifications: NotificationCenter::new(),
             lock,
@@ -288,6 +348,7 @@ impl Scene {
             theme,
             launcher: false,
             power_menu: false,
+            control_center: false,
             pending_power: None,
             notifications: NotificationCenter::new(),
             lock,
@@ -308,6 +369,7 @@ impl Scene {
     pub fn close_popups(&mut self) {
         self.launcher = false;
         self.power_menu = false;
+        self.control_center = false;
         self.pending_power = None;
     }
 
@@ -528,23 +590,33 @@ impl Scene {
             &time_str,
         );
 
-        // Top bar right: system status pill (network / volume / battery)
-        if let Some(status_label) = self.status.current.compact_label() {
-            let status_rect = layout.status_button();
-            if hover == Some(Action::ToggleMute) {
-                frame.rounded(status_rect, 8, Color { a: 32, ..accent });
-            } else {
-                frame.rounded(status_rect, 8, Color::rgba(255, 255, 255, 12));
-            }
-            frame.text_clipped(
-                status_rect.x + 10,
-                status_rect.y + 22,
-                status_rect.width as i32 - 20,
-                11.5,
-                muted,
-                &status_label,
+        // Top bar right: system status / Control Center pill (network / volume / battery)
+        let status_rect = layout.status_button();
+        let status_label = self
+            .status
+            .current
+            .compact_label()
+            .unwrap_or_else(|| "Система".to_owned());
+        if self.control_center || hover == Some(Action::ControlCenter) {
+            frame.rounded(
+                status_rect,
+                8,
+                Color {
+                    a: if self.control_center { 52 } else { 32 },
+                    ..accent
+                },
             );
+        } else {
+            frame.rounded(status_rect, 8, Color::rgba(255, 255, 255, 12));
         }
+        frame.text_clipped(
+            status_rect.x + 10,
+            status_rect.y + 22,
+            status_rect.width as i32 - 20,
+            11.5,
+            if self.control_center { fg } else { muted },
+            &status_label,
+        );
 
         // Top bar: DND / Notifications toggle pill
         let dnd_rect = layout.dnd_button();
@@ -679,6 +751,11 @@ impl Scene {
             self.draw_power_menu(&mut frame, layout, hover, p);
         }
 
+        // Control Center dropdown (rendered above toasts while unlocked)
+        if self.control_center && !self.lock.is_locked() {
+            self.draw_control_center(&mut frame, layout, hover, p);
+        }
+
         // Idle dimming veil (especially important for OLED static chrome protection)
         if let IdleState::Dimmed { opacity } = idle_state {
             frame.fill_screen(Color::rgba(0, 0, 0, opacity));
@@ -793,6 +870,218 @@ impl Scene {
                 );
             }
         }
+    }
+
+    fn draw_control_center(
+        &self,
+        frame: &mut Frame<'_>,
+        layout: Layout,
+        hover: Option<Action>,
+        p: &ThemePalette,
+    ) {
+        let r = layout.control_center();
+        frame.rounded(
+            r,
+            14,
+            Color {
+                a: 248,
+                ..p.surface
+            },
+        );
+        frame.text(r.x + 16, r.y + 26, 14.5, p.fg, "Центр управления");
+        if let Some(os_name) = &self.status.current.os_name {
+            frame.text_clipped(r.x + 188, r.y + 26, 136, 11.5, p.muted, os_name);
+        }
+
+        // Audio controls card
+        let audio_card = layout.cc_audio_card();
+        frame.rounded(audio_card, 10, p.surface_alt);
+        let (vol_pct, muted) = match &self.status.current.audio {
+            Some(a) => (a.percent, a.muted),
+            None => (0, true),
+        };
+        let audio_label = match &self.status.current.audio {
+            Some(a) if a.muted => format!("Без звука ({}%)", a.percent),
+            Some(a) => format!("{}%", a.percent),
+            None => "Нет микшера".to_owned(),
+        };
+        frame.text(audio_card.x + 12, audio_card.y + 20, 13.0, p.fg, "Звук");
+        frame.text_clipped(
+            audio_card.x + 180,
+            audio_card.y + 20,
+            124,
+            12.0,
+            if muted { p.danger_text } else { p.accent },
+            &audio_label,
+        );
+
+        let bar_w = audio_card.width - 24;
+        frame.rounded(
+            Rect::new(audio_card.x + 12, audio_card.y + 30, bar_w, 6),
+            3,
+            p.surface_elevated,
+        );
+        let fill_w = (u32::from(vol_pct) * bar_w) / 100;
+        if fill_w > 0 {
+            frame.rounded(
+                Rect::new(audio_card.x + 12, audio_card.y + 30, fill_w.max(6), 6),
+                3,
+                if muted { p.muted } else { p.accent },
+            );
+        }
+
+        let mute_lbl = if muted {
+            "Вкл. звук"
+        } else {
+            "Без звука"
+        };
+        for (btn, action, lbl) in [
+            (layout.cc_vol_down(), Action::VolumeDown, "−5%"),
+            (layout.cc_vol_mute(), Action::ToggleMute, mute_lbl),
+            (layout.cc_vol_up(), Action::VolumeUp, "+5%"),
+        ] {
+            let is_hover = hover == Some(action);
+            let bg = if is_hover {
+                Color { a: 72, ..p.accent }
+            } else {
+                p.surface_elevated
+            };
+            frame.rounded(btn, 7, bg);
+            frame.text_centered(btn.x + btn.width as i32 / 2, btn.y + 16, 12.0, p.fg, lbl);
+        }
+
+        // Network, Battery, RAM & Uptime card
+        let sys_card = layout.cc_system_card();
+        frame.rounded(sys_card, 10, p.surface_alt);
+
+        let (net_dot, net_text) = match &self.status.current.network {
+            Some(n) if n.connected && n.is_wifi => (p.ok, format!("Wi-Fi · {}", n.iface)),
+            Some(n) if n.connected => (p.ok, format!("Ethernet · {}", n.iface)),
+            Some(n) => (p.danger_soft, format!("Отключено · {}", n.iface)),
+            None => (p.muted, "Сеть: нет данных".to_owned()),
+        };
+        frame.rounded(
+            Rect::new(sys_card.x + 12, sys_card.y + 14, 8, 8),
+            4,
+            net_dot,
+        );
+        frame.text_clipped(
+            sys_card.x + 28,
+            sys_card.y + 22,
+            sys_card.width as i32 - 40,
+            12.5,
+            p.fg,
+            &net_text,
+        );
+
+        let bat_part = match (&self.status.current.battery, self.status.current.ac_online) {
+            (Some(b), _) if b.charging => format!("Батарея {}% (зарядка)", b.percent),
+            (Some(b), Some(true)) => format!("Батарея {}% (от сети)", b.percent),
+            (Some(b), _) => format!("Батарея {}%", b.percent),
+            (None, Some(true)) => "Питание от сети".to_owned(),
+            (None, Some(false)) => "От батареи (нет данных %)".to_owned(),
+            (None, None) => "Питание: нет данных".to_owned(),
+        };
+        let pwr_line = match self.status.current.uptime_secs {
+            Some(secs) => format!("{bat_part} · {}", format_uptime(secs)),
+            None => bat_part,
+        };
+        frame.rounded(
+            Rect::new(sys_card.x + 12, sys_card.y + 38, 8, 8),
+            4,
+            p.accent,
+        );
+        frame.text_clipped(
+            sys_card.x + 28,
+            sys_card.y + 46,
+            sys_card.width as i32 - 40,
+            12.0,
+            p.muted,
+            &pwr_line,
+        );
+
+        let (mem_text, mem_pct) = match self.status.current.memory {
+            Some(m) => {
+                let used_gb = m.used_mib as f64 / 1024.0;
+                let total_gb = m.total_mib as f64 / 1024.0;
+                let pct = m.percent();
+                (
+                    format!("ОЗУ: {used_gb:.1} / {total_gb:.1} ГБ ({pct}%)"),
+                    pct,
+                )
+            }
+            None => ("ОЗУ: нет данных".to_owned(), 0),
+        };
+        frame.text_clipped(
+            sys_card.x + 12,
+            sys_card.y + 70,
+            sys_card.width as i32 - 24,
+            12.0,
+            p.fg,
+            &mem_text,
+        );
+        let mem_bar_w = sys_card.width - 24;
+        frame.rounded(
+            Rect::new(sys_card.x + 12, sys_card.y + 80, mem_bar_w, 6),
+            3,
+            p.surface_elevated,
+        );
+        let mem_fill_w = (u32::from(mem_pct) * mem_bar_w) / 100;
+        if mem_fill_w > 0 {
+            let mem_color = if mem_pct >= 85 {
+                p.danger
+            } else if mem_pct >= 65 {
+                p.warn
+            } else {
+                p.ok
+            };
+            frame.rounded(
+                Rect::new(sys_card.x + 12, sys_card.y + 80, mem_fill_w.max(6), 6),
+                3,
+                mem_color,
+            );
+        }
+
+        // Quick actions row
+        let dnd_active = self.notifications.do_not_disturb();
+        let dnd_btn = layout.cc_dnd_button();
+        let dnd_bg = if dnd_active {
+            Color {
+                a: 72,
+                ..p.danger_soft
+            }
+        } else if hover == Some(Action::ToggleDnd) {
+            Color { a: 52, ..p.accent }
+        } else {
+            p.surface_alt
+        };
+        frame.rounded(dnd_btn, 9, dnd_bg);
+        frame.text_centered(
+            dnd_btn.x + dnd_btn.width as i32 / 2,
+            dnd_btn.y + 23,
+            12.5,
+            if dnd_active { p.danger_text } else { p.fg },
+            if dnd_active {
+                "Тихо: вкл."
+            } else {
+                "Не беспокоить"
+            },
+        );
+
+        let term_btn = layout.cc_terminal_button();
+        let term_bg = if hover == Some(Action::Terminal) {
+            Color { a: 52, ..p.accent }
+        } else {
+            p.surface_alt
+        };
+        frame.rounded(term_btn, 9, term_bg);
+        frame.text_centered(
+            term_btn.x + term_btn.width as i32 / 2,
+            term_btn.y + 23,
+            12.5,
+            p.fg,
+            "Терминал",
+        );
     }
 
     fn draw_notifications(
@@ -1096,6 +1385,8 @@ fn load_font() -> Result<Vec<u8>, Box<dyn Error>> {
     for path in [
         "C:/Windows/Fonts/segoeui.ttf",
         "/usr/local/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/local/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/local/share/fonts/Liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/System/Library/Fonts/Supplemental/Arial.ttf",
     ] {
@@ -1251,6 +1542,53 @@ mod tests {
                 now
             ),
             Some(Action::PopupSurface)
+        );
+
+        // Control Center hit-testing and popup surface consumption
+        scene.power_menu = false;
+        let status_btn = layout.status_button();
+        assert_eq!(
+            layout.hit(
+                f64::from(status_btn.x + 12),
+                f64::from(status_btn.y + 12),
+                &scene,
+                now
+            ),
+            Some(Action::ControlCenter)
+        );
+        scene.control_center = true;
+        let vol_up = layout.cc_vol_up();
+        assert_eq!(
+            layout.hit(
+                f64::from(vol_up.x + 10),
+                f64::from(vol_up.y + 10),
+                &scene,
+                now
+            ),
+            Some(Action::VolumeUp)
+        );
+        let cc_rect = layout.control_center();
+        assert_eq!(
+            layout.hit(
+                f64::from(cc_rect.x + 12),
+                f64::from(cc_rect.y + 12),
+                &scene,
+                now
+            ),
+            Some(Action::PopupSurface)
+        );
+
+        // Even if both popups were somehow open at once, Control Center (painted on top)
+        // takes precedence over the underlying power menu so VolumeUp never triggers logout.
+        scene.power_menu = true;
+        assert_eq!(
+            layout.hit(
+                f64::from(vol_up.x + 10),
+                f64::from(vol_up.y + 10),
+                &scene,
+                now
+            ),
+            Some(Action::VolumeUp)
         );
     }
 
