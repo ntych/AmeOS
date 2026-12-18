@@ -1,0 +1,369 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Configure AmeOS desktop locale (RU/EN/JA), Wayfire keyboard layouts, and
+# optional Fcitx5 input method integration.
+#
+# Usage:
+#   ame-locale [status | presets]
+#   ame-locale set [--preset NAME] [--lang LOCALE] [--layout LAYOUTS]
+#                  [--toggle OPTION] [--im none|fcitx5]
+#
+# Options (accepted before or after subcommand):
+#   --wayfire-default PATH  Override AMEOS_WAYFIRE_DEFAULT
+#   -h, --help              Show this help
+#
+# Presets:
+#   ru-en     ru_RU.UTF-8, us,ru (Alt+Shift), no IME
+#   en-ru     en_US.UTF-8, us,ru (Alt+Shift), no IME
+#   ru-en-ja  ru_RU.UTF-8, us,ru (Alt+Shift), fcitx5 IME
+#   en-ja     en_US.UTF-8, us, fcitx5 IME
+#   ja        ja_JP.UTF-8, jp,us (Alt+Shift), fcitx5 IME
+#   en        en_US.UTF-8, us, no IME
+set -eu
+export LC_ALL=C
+
+fail() { printf 'ame-locale: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '3,/^set -eu/{ /^set -eu/d; s/^# \{0,1\}//; p; }' "$0"
+}
+
+wayfire_default=${AMEOS_WAYFIRE_DEFAULT:-/etc/xdg/wayfire/wayfire-amede.ini}
+command=
+preset=
+lang_arg=
+layout_arg=
+toggle_arg=
+toggle_set=no
+im_arg=
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --wayfire-default|--preset|--lang|--layout|--toggle|--im)
+        [ "$#" -ge 2 ] || fail "missing value for $1"
+        case "$1" in
+        --wayfire-default) [ -n "$2" ] || fail "empty value for $1"; wayfire_default=$2 ;;
+        --preset) [ -n "$2" ] || fail "empty value for $1"; preset=$2 ;;
+        --lang) [ -n "$2" ] || fail "empty value for $1"; lang_arg=$2 ;;
+        --layout) [ -n "$2" ] || fail "empty value for $1"; layout_arg=$2 ;;
+        --toggle) toggle_arg=$2; toggle_set=yes ;;
+        --im) [ -n "$2" ] || fail "empty value for $1"; im_arg=$2 ;;
+        esac
+        shift 2
+        ;;
+    -h|--help) usage; exit 0 ;;
+    -*) fail "unknown option: $1" ;;
+    *)
+        if [ -z "$command" ]; then
+            command=$1
+        else
+            fail "unexpected argument: $1"
+        fi
+        shift
+        ;;
+    esac
+done
+
+[ -n "$command" ] || command=status
+case "$command" in
+status|presets)
+    if [ -n "$preset" ] || [ -n "$lang_arg" ] || [ -n "$layout_arg" ] || [ "$toggle_set" = yes ] || [ -n "$im_arg" ]; then
+        fail "$command does not accept configuration flags (use 'ame-locale set ...')"
+    fi
+    ;;
+set) ;;
+*) fail "unknown command: $command" ;;
+esac
+
+config=${XDG_CONFIG_HOME:-${HOME:?set XDG_CONFIG_HOME or HOME}/.config}
+config=${config%/}
+locale_env=$config/amede/locale.env
+wayfire=$config/wayfire
+
+validate_locale() {
+    case "$1" in
+    [A-Za-z][A-Za-z]_[A-Za-z][A-Za-z].UTF-8|[A-Za-z][A-Za-z][A-Za-z]_[A-Za-z][A-Za-z].UTF-8) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+validate_layout() {
+    case "$1" in
+    ''|,*|*,|*,,*|*[!a-z0-9_,]*) return 1 ;;
+    *) return 0 ;;
+    esac
+}
+
+validate_toggle() {
+    case "$1" in
+    '') return 0 ;;
+    *[!a-zA-Z0-9_:,-]*) return 1 ;;
+    *) return 0 ;;
+    esac
+}
+
+validate_im() {
+    case "$1" in
+    none|fcitx5) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+read_saved_locale() {
+    saved_lang=
+    saved_im=none
+    if [ -f "$locale_env" ] && [ -r "$locale_env" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+            ''|'#'*) continue ;;
+            AMEOS_LANG=*)
+                val=${line#AMEOS_LANG=}
+                validate_locale "$val" && saved_lang=$val
+                ;;
+            AMEOS_IM=*)
+                val=${line#AMEOS_IM=}
+                validate_im "$val" && saved_im=$val
+                ;;
+            esac
+        done < "$locale_env"
+    fi
+}
+
+read_wayfire_input() {
+    wf_file=$1
+    wf_layout=
+    wf_options=
+    [ -f "$wf_file" ] && [ -r "$wf_file" ] || return 0
+    wf_parsed=$(awk '
+        {
+            if ($0 ~ /^[[:blank:]]*\[[^]]+\][[:blank:]]*(#.*)?$/) {
+                sec = $0
+                sub(/#.*$/, "", sec)
+                sub(/^[[:blank:]]*\[/, "", sec)
+                sub(/\][[:blank:]]*$/, "", sec)
+                gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", sec)
+                sec = tolower(sec)
+                next
+            }
+            if (sec != "input" || $0 ~ /^[[:blank:]]*[#;]/ || !index($0, "=")) next
+            k = $0; sub(/=.*/, "", k); gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", k)
+            v = $0; sub(/^[^=]*=/, "", v); sub(/[[:blank:]]+[#;].*$/, "", v); gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", v)
+            if (k == "kb_layout") layout = v
+            else if (k == "kb_options") opts = v
+        }
+        END {
+            printf "%s\n%s\n", layout, opts
+        }' < "$wf_file")
+    wf_layout=$(printf '%s\n' "$wf_parsed" | sed -n '1p')
+    wf_options=$(printf '%s\n' "$wf_parsed" | sed -n '2p')
+}
+
+active_wayfire_read_path() {
+    if [ -n "${WAYFIRE_CONFIG_FILE:-}" ] && [ -f "$WAYFIRE_CONFIG_FILE" ]; then
+        printf '%s' "$WAYFIRE_CONFIG_FILE"
+    elif [ -f "$wayfire/wayfire.ini" ]; then
+        printf '%s' "$wayfire/wayfire.ini"
+    elif [ -f "$wayfire/wayfire-amede.ini" ]; then
+        printf '%s' "$wayfire/wayfire-amede.ini"
+    elif [ -f "$wayfire_default" ]; then
+        printf '%s' "$wayfire_default"
+    fi
+}
+
+if [ "$command" = presets ]; then
+    cat <<'EOF'
+ru-en     ru_RU.UTF-8  us,ru  grp:alt_shift_toggle  im=none
+en-ru     en_US.UTF-8  us,ru  grp:alt_shift_toggle  im=none
+ru-en-ja  ru_RU.UTF-8  us,ru  grp:alt_shift_toggle  im=fcitx5
+en-ja     en_US.UTF-8  us     -                     im=fcitx5
+ja        ja_JP.UTF-8  jp,us  grp:alt_shift_toggle  im=fcitx5
+en        en_US.UTF-8  us     -                     im=none
+EOF
+    exit 0
+fi
+
+read_saved_locale
+read_wf=$(active_wayfire_read_path)
+wf_layout=
+wf_options=
+[ -z "$read_wf" ] || read_wayfire_input "$read_wf"
+
+if [ "$command" = status ]; then
+    fcitx_avail=no
+    command -v fcitx5 >/dev/null 2>&1 && fcitx_avail=yes
+    printf 'lang=%s\n' "${saved_lang:-${LANG:-C.UTF-8}}"
+    printf 'kb_layout=%s\n' "${wf_layout:-us,ru}"
+    printf 'kb_options=%s\n' "${wf_options}"
+    printf 'im=%s\n' "$saved_im"
+    printf 'fcitx5_installed=%s\n' "$fcitx_avail"
+    exit 0
+fi
+
+# ── set subcommand ────────────────────────────────────────────────────────────
+lang=${saved_lang:-ru_RU.UTF-8}
+layout=${wf_layout:-us,ru}
+toggle=${wf_options}
+im=$saved_im
+
+if [ -n "$preset" ]; then
+    case "$preset" in
+    ru-en)    lang=ru_RU.UTF-8; layout=us,ru; toggle=grp:alt_shift_toggle; im=none ;;
+    en-ru)    lang=en_US.UTF-8; layout=us,ru; toggle=grp:alt_shift_toggle; im=none ;;
+    ru-en-ja) lang=ru_RU.UTF-8; layout=us,ru; toggle=grp:alt_shift_toggle; im=fcitx5 ;;
+    en-ja)    lang=en_US.UTF-8; layout=us;    toggle=;                     im=fcitx5 ;;
+    ja)       lang=ja_JP.UTF-8; layout=jp,us; toggle=grp:alt_shift_toggle; im=fcitx5 ;;
+    en)       lang=en_US.UTF-8; layout=us;    toggle=;                     im=none ;;
+    *) fail "unknown preset: $preset (see 'ame-locale presets')" ;;
+    esac
+fi
+
+[ -z "$lang_arg" ] || lang=$lang_arg
+[ -z "$layout_arg" ] || layout=$layout_arg
+[ "$toggle_set" != yes ] || toggle=$toggle_arg
+[ -z "$im_arg" ] || im=$im_arg
+
+if [ -z "$preset" ] && [ -z "$lang_arg" ] && [ -z "$layout_arg" ] && [ "$toggle_set" = no ] && [ -z "$im_arg" ]; then
+    fail 'set requires at least one of --preset, --lang, --layout, --toggle, or --im'
+fi
+
+validate_locale "$lang" || fail "invalid --lang (expected e.g. ru_RU.UTF-8, en_US.UTF-8, ja_JP.UTF-8): $lang"
+validate_layout "$layout" || fail "invalid --layout (expected comma-separated layout ids like us,ru): $layout"
+validate_toggle "$toggle" || fail "invalid --toggle option: $toggle"
+validate_im "$im" || fail "invalid --im (expected none or fcitx5): $im"
+
+tmp=
+cleanup() { if [ -n "$tmp" ]; then rm -f "$tmp"; fi; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+write_file() {
+    dest=$1
+    shift
+    [ ! -d "$dest" ] || fail "expected a file: $dest"
+    tmp=$(mktemp "${dest%/*}/.ame-locale.XXXXXX")
+    if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+        cp -p "$dest" "$tmp" 2>/dev/null || true
+    fi
+    "$@" > "$tmp"
+    mv -f "$tmp" "$dest"
+    tmp=
+}
+
+update_wayfire_locale() {
+    awk -v layout="$layout" -v opts="$toggle" -v im="$im" '
+        function emit_opt(key, val, suffix) {
+            if (val == "") print key " =" suffix
+            else print key " = " val suffix
+            written[key] = 1
+        }
+        function finish() {
+            if (section == "input") {
+                if (!written["kb_layout"]) emit_opt("kb_layout", layout, "")
+                if (!written["kb_options"]) emit_opt("kb_options", opts, "")
+            }
+            if (section == "autostart" && im == "fcitx5" && !written["fcitx5"]) {
+                print "fcitx5 = fcitx5 -d"
+                written["fcitx5"] = 1
+            }
+        }
+        /^[[:space:]]*$/ { blanks = blanks $0 "\n"; next }
+        {
+            if ($0 ~ /^[[:blank:]]*\[[^]]+\][[:blank:]]*(#.*)?$/) {
+                finish()
+                section = $0
+                sub(/#.*$/, "", section)
+                sub(/^[[:blank:]]*\[/, "", section)
+                sub(/\][[:blank:]]*$/, "", section)
+                gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", section)
+                section = tolower(section)
+                found[section] = 1
+            }
+            printf "%s", blanks
+            blanks = ""
+            if ($0 ~ /^[[:blank:]]*[#;]/) {
+                print
+                next
+            }
+            key = $0
+            sub(/=.*/, "", key)
+            gsub(/^[[:blank:]]+|[[:blank:]]+$/, "", key)
+            if (index($0, "=")) {
+                suffix = match($0, /[[:blank:]]+[#;].*$/) ? substr($0, RSTART) : ""
+                if (section == "input" && key == "kb_layout") {
+                    emit_opt("kb_layout", layout, suffix)
+                    next
+                }
+                if (section == "input" && key == "kb_options") {
+                    emit_opt("kb_options", opts, suffix)
+                    next
+                }
+                if (section == "autostart" && key == "fcitx5") {
+                    if (im == "fcitx5") {
+                        print "fcitx5 = fcitx5 -d" suffix
+                        written["fcitx5"] = 1
+                    }
+                    next
+                }
+            }
+            print
+        }
+        END {
+            finish()
+            printf "%s", blanks
+            if (!found["input"]) {
+                if (NR && !length(blanks)) print ""
+                print "[input]"
+                emit_opt("kb_layout", layout, "")
+                emit_opt("kb_options", opts, "")
+            }
+            if (im == "fcitx5" && !found["autostart"]) {
+                if (!found["input"] || (NR && !length(blanks))) print ""
+                print "[autostart]"
+                print "fcitx5 = fcitx5 -d"
+            }
+        }' < "$1"
+}
+
+sync_wayfire_locale() {
+    target=${WAYFIRE_CONFIG_FILE:-}
+    if [ -n "$target" ] && { [ -L "$target" ] || [ -f "$target" ]; } &&
+        [ "$target" != "$wayfire_default" ] && [ ! "$target" -ef "$wayfire_default" ]; then
+        case "$target" in /*) ;; *) target=./$target ;; esac
+    elif [ -L "$wayfire/wayfire.ini" ] || [ -f "$wayfire/wayfire.ini" ]; then
+        target=$wayfire/wayfire.ini
+    elif { [ -L "$wayfire/wayfire-amede.ini" ] || [ -f "$wayfire/wayfire-amede.ini" ]; } &&
+        [ ! "$wayfire/wayfire-amede.ini" -ef "$wayfire_default" ]; then
+        target=$wayfire/wayfire-amede.ini
+    elif [ -f "$wayfire_default" ]; then
+        mkdir -p "$wayfire"
+        write_file "$wayfire/wayfire.ini" update_wayfire_locale "$wayfire_default"
+        return 0
+    else
+        return 0
+    fi
+    if [ -L "$target" ]; then
+        printf 'ame-locale: warning: skipping symlinked Wayfire config: %s\n' "$target" >&2
+        return 0
+    fi
+    if [ "$target" -ef "$wayfire_default" ] || [ ! -w "$target" ] || [ ! -w "${target%/*}/" ]; then
+        printf 'ame-locale: warning: skipping protected Wayfire config: %s\n' "$target" >&2
+        return 0
+    fi
+    write_file "$target" update_wayfire_locale "$target"
+}
+
+render_locale_env() {
+    printf '# Generated automatically by ame-locale — safe key=value format.\n'
+    printf 'AMEOS_LANG=%s\n' "$lang"
+    printf 'AMEOS_IM=%s\n' "$im"
+}
+
+mkdir -p "$config/amede"
+sync_wayfire_locale
+write_file "$locale_env" render_locale_env
+
+printf 'ame-locale: lang=%s kb_layout=%s kb_options=%s im=%s\n' \
+    "$lang" "$layout" "${toggle:--}" "$im"
+if [ "$im" = fcitx5 ] && ! command -v fcitx5 >/dev/null 2>&1; then
+    printf 'ame-locale: note: fcitx5 is not installed yet; install via ameos/packages/i18n-ja.pkglist\n' >&2
+fi

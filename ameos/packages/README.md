@@ -10,6 +10,17 @@ offline and package-free.
 Contains Wayfire, Wayland, `seatd`, Mesa/XWayland, Foot and Cyrillic/Latin font
 packages (`dejavu`, `liberation-fonts-ttf`).
 
+## `i18n-ja.pkglist`
+
+Optional Japanese CJK font and Wayland IME manifest (`noto-jp`, `fcitx5`,
+`fcitx5-configtool`, `ja-fcitx5-anthy`) using official FreeBSD `pkg` names.
+Validate and install with `--manifest ameos/packages/i18n-ja.pkglist`:
+
+```sh
+sh ameos/scripts/check-desktop-packages.sh --manifest ameos/packages/i18n-ja.pkglist
+sh ameos/scripts/install-desktop-packages.sh --manifest ameos/packages/i18n-ja.pkglist --apply
+```
+
 ### 1. Validate manifest and staging plan (any POSIX host, offline)
 
 ```sh
