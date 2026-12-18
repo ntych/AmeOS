@@ -11,7 +11,32 @@ fail() {
 scriptdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 root=$(CDPATH= cd -- "$scriptdir/../.." && pwd -P)
 profile=desktop-amd64
-manifest="$root/ameos/packages/$profile.pkglist"
+manifest=
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --profile)
+        [ "$#" -ge 2 ] || fail "missing value for $1"
+        profile=$2
+        shift 2
+        ;;
+    --manifest)
+        [ "$#" -ge 2 ] || fail "missing value for $1"
+        manifest=$2
+        shift 2
+        ;;
+    --help|-h)
+        printf 'Usage: sh ameos/scripts/check-desktop-packages.sh [--profile NAME] [--manifest PATH]\n'
+        exit 0
+        ;;
+    *) fail "unknown argument: $1" ;;
+    esac
+done
+
+case "$profile" in
+*[!a-zA-Z0-9._-]*|*..*) fail "invalid --profile name: $profile" ;;
+esac
+[ -n "$manifest" ] || manifest="$root/ameos/packages/$profile.pkglist"
 profile_conf="$root/ameos/profiles/$profile.conf"
 
 [ -f "$profile_conf" ] || fail "profile not found: $profile_conf"

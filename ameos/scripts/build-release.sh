@@ -13,7 +13,8 @@ usage()
 {
 	cat <<'EOF'
 Usage: sh ameos/scripts/build-release.sh [--plan|--check] [--profile NAME] [--jobs N]
-           [--packages-dir DIR | --no-stage-packages] [--with-rust-bins] --workdir /new/path
+           [--packages-dir DIR | --no-stage-packages] [--with-rust-bins]
+           [--sign-key PATH] --workdir /new/path
 
   --plan               Show inputs and stages without creating files (any POSIX host).
   --check              Check native FreeBSD tools and resources without building.
@@ -22,6 +23,7 @@ Usage: sh ameos/scripts/build-release.sh [--plan|--check] [--profile NAME] [--jo
   --packages-dir DIR   Use a pre-staged offline package repo directory (desktop profiles only).
   --no-stage-packages  Skip fetching pkg archives during a desktop build (offline media).
   --with-rust-bins     Compile and bundle ame-loader (and amede on desktop) into overlay.tar.
+  --sign-key PATH      Sign CHECKSUM.SHA256/SHA512 with signify(1) using secret key PATH.
   --workdir            New, absolute directory outside the source checkout.
   --help               Show this help.
 
@@ -38,19 +40,24 @@ workdir=
 packages_dir=
 no_stage_packages=no
 with_rust_bins=no
+sign_key=
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--plan) plan=yes; shift ;;
 	--check) check=yes; shift ;;
 	--no-stage-packages) no_stage_packages=yes; shift ;;
 	--with-rust-bins) with_rust_bins=yes; shift ;;
-	--jobs|--workdir|--profile|--packages-dir)
+	--jobs|--workdir|--profile|--packages-dir|--sign-key)
 		[ "$#" -ge 2 ] || fail "missing value for $1"
 		case "$1" in
 		--jobs) jobs=$2 ;;
 		--workdir) workdir=$2 ;;
 		--profile) profile=$2 ;;
 		--packages-dir) packages_dir=$2 ;;
+		--sign-key)
+			[ -n "$2" ] || fail 'missing value for --sign-key'
+			sign_key=$2
+			;;
 		esac
 		shift 2
 		;;
@@ -87,6 +94,23 @@ case "$root" in *[!a-zA-Z0-9_./-]*) fail 'source path must not contain spaces or
 case "$workdir/" in "$root/"*) fail 'workdir must be outside the source checkout' ;; esac
 command -v git >/dev/null 2>&1 || fail 'git is required'
 [ "$(git -C "$root" rev-parse --show-prefix)" = '' ] || fail 'expected a repository root'
+
+if [ -n "$sign_key" ]; then
+	case "$sign_key" in
+	/*) ;;
+	*) fail '--sign-key must be an absolute path' ;;
+	esac
+	case "$sign_key" in
+	*[!a-zA-Z0-9_./-]*|*/../*|*/./*|*/..|*/.|*/|*//*)
+		fail '--sign-key must use simple path components' ;;
+	esac
+	[ -f "$sign_key" ] || fail "signing key not found: $sign_key"
+	sign_key_dir=$(cd "$(dirname "$sign_key")" && pwd -P)
+	sign_key="$sign_key_dir/$(basename "$sign_key")"
+	case "$sign_key" in
+	"$root/"*|"$workdir/"*) fail '--sign-key must be stored outside the source checkout and workdir' ;;
+	esac
+fi
 
 base=$(cat "$root/ameos/base-revision")
 case "$base" in ''|*[!0-9a-f]*) fail 'invalid base revision' ;; esac
@@ -136,6 +160,11 @@ if [ "$with_packages" = yes ]; then
 		done
 		[ -d "$packages_dir" ] || fail "pre-staged package repo directory not found: $packages_dir"
 		packages_dir=$(cd "$packages_dir" && pwd -P)
+		if [ -n "$sign_key" ]; then
+			case "$sign_key" in
+			"$packages_dir/"*) fail '--sign-key must not reside inside --packages-dir (offline media would embed the private key)' ;;
+			esac
+		fi
 		sh "$root/ameos/scripts/stage-desktop-packages.sh" \
 			--verify --profile "$profile" --destdir "$packages_dir" >/dev/null
 	fi
@@ -205,6 +234,9 @@ fi
 if [ "$with_rust_bins" = yes ]; then
 	printf '%s\n' 'Rust binaries: enabled (--with-rust-bins)'
 fi
+if [ -n "$sign_key" ]; then
+	printf 'Release signing: enabled (signify key: %s)\n' "$sign_key"
+fi
 if [ -n "$dirty" ]; then
 	if [ "$plan" = yes ]; then
 		printf '%s\n' 'NOTE: checkout has uncommitted files; commit them before building.'
@@ -228,6 +260,9 @@ if [ "$with_packages" = yes ]; then
 fi
 if [ "$with_rust_bins" = yes ]; then
 	command -v cargo >/dev/null 2>&1 || fail 'missing host tool: cargo (required by --with-rust-bins)'
+fi
+if [ -n "$sign_key" ]; then
+	command -v "${AMEOS_SIGNIFY_BIN:-signify}" >/dev/null 2>&1 || fail 'missing host tool: signify (required by --sign-key)'
 fi
 
 check_space()
@@ -453,4 +488,7 @@ fi
 	sha256 "$release"-* > CHECKSUM.SHA256
 	sha512 "$release"-* > CHECKSUM.SHA512
 )
+if [ -n "$sign_key" ]; then
+	sh "$src/ameos/scripts/sign-release.sh" --sign --seckey "$sign_key" --artifacts-dir "$workdir/artifacts"
+fi
 printf 'Release media created in %s/artifacts; boot testing is still required.\n' "$workdir"

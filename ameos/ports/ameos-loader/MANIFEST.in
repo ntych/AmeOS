@@ -1,0 +1,12 @@
+name: "ameos-loader"
+version: "@PKG_VERSION@"
+origin: "sysutils/ameos-loader"
+comment: "Interactive ZFS Boot Environment TUI menu for AmeOS"
+desc: "Boot-time and administrative TUI selector for FreeBSD ZFS Boot Environments and kernels on AmeOS."
+maintainer: "ameos-dev@local"
+www: "https://github.com/ntych/AmeOS"
+abi: "@PKG_ABI@"
+prefix: "/usr/local"
+licenses: ["BSD2CLAUSE"]
+licenselogic: "single"
+categories: ["sysutils"]

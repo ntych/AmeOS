@@ -1,0 +1,234 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Collect read-only diagnostics on FreeBSD hosts and guests.
+set -eu
+export LC_ALL=C
+
+usage() {
+    cat <<'EOF'
+Usage: ameos-hw-report [-o PATH | --output PATH] [--redact | --no-redact]
+  -o, --output PATH  Atomically replace PATH instead of writing to stdout.
+      --redact       Hide MAC addresses, non-loopback IPs and SSIDs (default).
+      --no-redact    Include raw probe output. Review before sharing.
+  -h, --help         Show this help.
+EOF
+}
+
+fail() { printf 'ameos-hw-report: %s\n' "$*" >&2; exit 1; }
+
+output=
+redact=on
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --redact) redact=on ;;
+    --no-redact) redact=off ;;
+    -o|--output)
+        case "${2:-}" in
+        ''|-*) fail "missing value for $1" ;;
+        esac
+        output=$2
+        shift
+        ;;
+    *) fail "unknown option: $1" ;;
+    esac
+    shift
+done
+
+os_release=${AMEOS_OS_RELEASE:-/etc/os-release}
+dri_dir=${AMEOS_DRI_DIR:-/dev/dri}
+sndstat=${AMEOS_SNDSTAT:-/dev/sndstat}
+seatd_sock=${AMEOS_SEATD_SOCK:-/var/run/seatd.sock}
+unavailable='(unavailable)'
+
+# Discard diagnostics and partial results from failed or unprivileged probes.
+probe() {
+    if result=$("$@" 2>/dev/null) && [ -n "$result" ]; then
+        printf '%s\n' "$result"
+    else
+        printf '%s\n' "$unavailable"
+    fi
+}
+
+release_fields() {
+    # Treat values as data, including any shell syntax inside quotes.
+    probe awk '
+        /^(PRETTY_NAME|VERSION|VARIANT_ID|BUILD_ID)=/ {
+            sub(/\r$/, "")
+            key = substr($0, 1, index($0, "=") - 1)
+            value = substr($0, length(key) + 2)
+            if (value ~ /^".*"$/ || value ~ /^\047.*\047$/)
+                value = substr(value, 2, length(value) - 2)
+            print key "=" value
+        }
+    ' "$os_release"
+}
+
+graphics() {
+    # pciconf starts each device at column one, followed by indented details.
+    probe pciconf -lv | awk '
+        function flush() {
+            if (tolower(block) ~ /vgapci|display|class=0x03/) {
+                printf "%s", block
+                found = 1
+            }
+        }
+        /^[^[:space:]]/ { flush(); block = "" }
+        { block = block $0 "\n" }
+        END { flush(); if (!found) print "(unavailable)" }
+    '
+    printf '\n/dev/dri:\n'
+    probe ls -1 "$dri_dir"
+    printf '\nkldstat (graphics modules):\n'
+    probe kldstat | awk '
+        tolower($0) ~ /drm|i915|amdgpu|radeonkms|nvidia/ { print; found = 1 }
+        END { if (!found) print "(unavailable)" }
+    '
+}
+
+desktop() {
+    for tool in wayfire amede amede-session foot seatd fcitx5 ame-loader ame-theme ame-locale ame-be; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            printf '%s: available\n' "$tool"
+        else
+            printf '%s: %s\n' "$tool" "$unavailable"
+        fi
+    done
+    if [ -S "$seatd_sock" ]; then
+        printf 'seatd socket: present\n'
+    else
+        printf 'seatd socket: %s\n' "$unavailable"
+    fi
+    if groups=$(id -Gn 2>/dev/null); then
+        case " $groups " in
+        *' video '*) printf 'video group: yes\n' ;;
+        *) printf 'video group: no\n' ;;
+        esac
+    else
+        printf 'video group: %s\n' "$unavailable"
+    fi
+}
+
+section() {
+    printf '```\n\n## %s\n\n```text\n' "$1"
+}
+
+report() {
+    printf '# AmeOS Hardware Validation Report\n\n'
+    printf 'Generated (UTC): %s\n\n' "$(probe date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    printf 'Redaction: %s\n\n```text\n' "$redact"
+    printf 'uname -a: '
+    probe uname -a
+    printf '/etc/os-release:\n'
+    release_fields
+
+    section 'System & Firmware'
+    for key in hw.model hw.ncpu hw.physmem machdep.bootmethod; do
+        printf '%s: ' "$key"
+        probe sysctl -n "$key"
+    done
+
+    section 'Graphics & DRM'
+    printf 'pciconf -lv (display devices):\n'
+    graphics
+
+    section 'Network'
+    printf 'ifconfig:\n'
+    probe ifconfig
+
+    section 'Audio'
+    printf 'mixer:\n'
+    probe mixer
+    printf '\n/dev/sndstat:\n'
+    probe cat "$sndstat"
+
+    section 'Power & Battery'
+    for key in hw.acpi.acline hw.acpi.battery.life hw.acpi.battery.state hw.acpi.battery.time; do
+        printf '%s: ' "$key"
+        probe sysctl -n "$key"
+    done
+
+    section 'Storage & ZFS Boot Environments'
+    printf 'zpool status -x:\n'
+    probe zpool status -x
+    printf '\nbectl list:\n'
+    probe bectl list
+
+    section 'Desktop Stack Readiness'
+    desktop
+    printf '```\n'
+}
+
+# Apply the same privacy rules to every probe, preserving whitespace and
+# unrelated colon-separated values such as PCI locations and timestamps.
+redact_report() {
+    awk '
+    function hide_ssid(line,    prefix, tail) {
+        if (!match(tolower(line), /(^|[[:space:]])ssid[[:space:]]+/))
+            return line
+        prefix = substr(line, 1, RSTART + RLENGTH - 1)
+        tail = substr(line, RSTART + RLENGTH)
+        if (match(tail, /[[:space:]]+(channel|bssid|mesh ID)[[:space:]]/))
+            tail = substr(tail, RSTART)
+        else
+            tail = ""
+        return prefix "<redacted>" tail
+    }
+    function address(s,    n, parts, i) {
+        if (index(s, ":") == 0) {
+            # A dotted build number can look like an IPv4 address.
+            split(s, parts, /[.]/)
+            for (i = 1; i <= 4; i++)
+                if (parts[i] > 255) return s
+            return s ~ /^127\./ ? s : "<redacted-ipv4>"
+        }
+        n = split(s, parts, ":")
+        if (index(s, "::") || n >= 8 || (n == 7 && index(s, "."))) {
+            if (s ~ /^[0:]+:0*1$/) return s
+            return "<redacted-ipv6>"
+        }
+        # A label such as "MAC:" can contribute one extra field.
+        if (n == 6 || n == 7) {
+            for (i = n - 5; i <= n; i++)
+                if (length(parts[i]) != 2) return s
+            return (n == 7 ? parts[1] ":" : "") "<redacted-mac>"
+        }
+        return s
+    }
+    BEGIN {
+        ipv4 = "[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+"
+        # Include the dotted tail of an IPv4-mapped IPv6 address.
+        candidate = "[[:xdigit:]]*:[[:xdigit:]]*:[[:xdigit:]:]*(" ipv4 ")?|" ipv4
+    }
+    {
+        line = hide_ssid($0)
+        out = ""
+        while (match(line, candidate)) {
+            token = substr(line, RSTART, RLENGTH)
+            out = out substr(line, 1, RSTART - 1) address(token)
+            line = substr(line, RSTART + RLENGTH)
+        }
+        print out line
+    }'
+}
+
+render() {
+    if [ "$redact" = on ]; then
+        report | redact_report
+    else
+        report
+    fi
+}
+
+if [ -z "$output" ]; then
+    render
+else
+    case "$output" in /*) ;; *) output=./$output ;; esac
+    [ ! -d "$output" ] || fail "output is a directory: $output"
+    tmp=$(mktemp "${output%/*}/.ameos-hw-report.XXXXXX")
+    trap 'rm -f "$tmp"' 0
+    trap 'exit 1' HUP INT TERM
+    render > "$tmp"
+    mv -f "$tmp" "$output"
+    trap - 0 HUP INT TERM
+fi

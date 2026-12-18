@@ -1,0 +1,12 @@
+name: "ameos-themes"
+version: "@PKG_VERSION@"
+origin: "x11-themes/ameos-themes"
+comment: "Unified AmeOS theme tokens (Amaterasu, Sakura, OLED)"
+desc: "Canonical AmeOS theme token definitions shared across AmeDE, foot, and Wayfire."
+maintainer: "ameos-dev@local"
+www: "https://github.com/ntych/AmeOS"
+abi: "FreeBSD:*:*"
+prefix: "/usr/local"
+licenses: ["BSD2CLAUSE"]
+licenselogic: "single"
+categories: ["x11-themes"]

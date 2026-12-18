@@ -6,17 +6,17 @@
 | --- | --- | --- |
 | `base-revision` | Исходный коммит FreeBSD | Зафиксирован |
 | `profiles/` | Состав и параметры сборки | `base-amd64`, `compact-amd64`, `v0.2-b-amd64`, `desktop-amd64` |
-| `scripts/` | Сборка образов, overlay, `ame-loader`, `amede`, staging пакетов и проверки | Полная сборка `compact-amd64` подтверждена; `desktop-amd64` с офлайн-staging пакетов |
+| `scripts/` | Сборка образов, overlay, `ame-loader`, `amede`, пакеты, `ame-theme`, `ame-locale`, `ameos-setup-user`, `ame-be`, `ameos-hw-report`, `sign-release.sh` | Полная сборка `compact-amd64` подтверждена; полный набор CLI и desktop-автоматизации |
 | `docs/` | Архитектура, сборка, дорожная карта, валидация | Актуальная документация |
 | `graphics/` | Программный графический API (`ame-gfx`) | Буфер XRGB8888, композиция слоёв, SSE2 на amd64 |
-| `desktop/` | Компоненты и сессия AmeDE (`amede`) | Оконный прототип: темы, уведомления, блокировка экрана и защита OLED |
+| `desktop/` | Компоненты и сессия AmeDE (`amede`) | Панель, часы TZif, статус FreeBSD, меню питания, уведомления, блокировка/OLED, синхронизация тем |
 | `loader/` | Интерактивное меню загрузки (`ame-loader`) | TUI-меню: выбор ядра, профили, ZFS BE, recovery и диагностика |
 | `compatibility/` | Слой совместимости (`ame-compat`) | Минимальный ABI на C/C++/Rust и x86_64 ASM |
-| `themes/` | Общая система оформления | Описаны требования |
+| `themes/` | Общая система оформления | Канонические токены `amaterasu`, `sakura`, `oled` + синхронизация `AmeDE`/`foot`/`Wayfire` |
 | `overlay/` | Системные конфиги и сервисы AmeOS поверх базы | Применяется через `apply-overlay.sh`, упаковывается при сборке |
-| `packages/` | Манифесты пакетов FreeBSD `pkg` | `desktop-amd64.pkglist`, `stage-desktop-packages.sh`, `install-desktop-packages.sh` |
-| `ports/` | Будущие собственные пакеты AmeOS | Рецептов пока нет |
-| `tests/` | Автотесты скриптов сборки, overlay, пакетов и сессии | Без компиляции FreeBSD |
+| `packages/` | Манифесты пакетов FreeBSD `pkg` | `desktop-amd64.pkglist`, `i18n-ja.pkglist`, `stage-desktop-packages.sh`, `install-desktop-packages.sh` |
+| `ports/` | Нативные рецепты FreeBSD `.pkg` | `ameos-themes`, `ameos-loader`, `ameos-desktop` и `build-pkgs.sh` (`pkg create`) |
+| `tests/` | Автотесты сборки, overlay, пакетов, сессии, тем, локалей, BE, железа и подписи | Без компиляции FreeBSD |
 
 Скрипт `build-release.sh` создаёт установочные носители средствами FreeBSD и
 подготавливает архив рендеренного overlay (`*-overlay.tar`).
@@ -35,8 +35,19 @@ node ameos/tests/build-release.test.mjs
 node ameos/tests/apply-overlay.test.mjs
 node ameos/tests/amede-session.test.mjs
 node ameos/tests/desktop-packages.test.mjs
+node ameos/tests/ame-notify.test.mjs
+node ameos/tests/ame-theme.test.mjs
+node ameos/tests/ame-locale.test.mjs
+node ameos/tests/ameos-setup-user.test.mjs
+node ameos/tests/ports-pkg.test.mjs
+node ameos/tests/ame-be.test.mjs
+node ameos/tests/hw-report.test.mjs
+node ameos/tests/sign-release.test.mjs
 sh ameos/scripts/check-desktop-packages.sh
-cargo test --manifest-path ameos/Cargo.toml -p ame-loader -p amede --no-default-features
+sh ameos/scripts/check-desktop-packages.sh --manifest ameos/packages/i18n-ja.pkglist
+sh ameos/ports/build-pkgs.sh --validate
+cargo test --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader
+cargo test --manifest-path ameos/Cargo.toml -p amede --no-default-features
 ```
 
 Полный маршрут сборки образов описан в [инструкции сборки](docs/build.md).

@@ -20,6 +20,48 @@ export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 # interactive SSH prompt inside the desktop session.
 unset SSH_ASKPASS
 
+# Load optional user locale/IME preferences created by `ame-locale` without
+# sourcing/evaling arbitrary shell code and using only POSIX shell built-ins.
+locale_env="$XDG_CONFIG_HOME/amede/locale.env"
+ameos_lang=
+ameos_im=
+if [ -f "$locale_env" ] && [ -r "$locale_env" ]; then
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		''|'#'*) continue ;;
+		AMEOS_LANG=*)
+			val=${line#AMEOS_LANG=}
+			case "$val" in
+			[A-Za-z][A-Za-z]_[A-Za-z][A-Za-z].UTF-8|[A-Za-z][A-Za-z][A-Za-z]_[A-Za-z][A-Za-z].UTF-8)
+				ameos_lang=$val
+				;;
+			esac
+			;;
+		AMEOS_IM=*)
+			val=${line#AMEOS_IM=}
+			case "$val" in
+			none|fcitx5) ameos_im=$val ;;
+			esac
+			;;
+		esac
+	done < "$locale_env"
+fi
+
+if [ -n "$ameos_lang" ]; then
+	LANG="$ameos_lang"
+	LC_CTYPE="$ameos_lang"
+	export LANG LC_CTYPE
+fi
+
+if [ "$ameos_im" = fcitx5 ] && command -v fcitx5 >/dev/null 2>&1; then
+	GTK_IM_MODULE=fcitx
+	QT_IM_MODULE=fcitx
+	XMODIFIERS='@im=fcitx'
+	SDL_IM_MODULE=fcitx
+	GLFW_IM_MODULE=ibus
+	export GTK_IM_MODULE QT_IM_MODULE XMODIFIERS SDL_IM_MODULE GLFW_IM_MODULE
+fi
+
 command -v wayfire >/dev/null 2>&1 || {
 	echo "amede-session: wayfire not found in PATH" >&2
 	exit 127

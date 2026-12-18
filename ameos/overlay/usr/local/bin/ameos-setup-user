@@ -1,0 +1,316 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# First-run desktop user onboarding wizard for AmeOS.
+# Adds the desktop user to FreeBSD's `video` group (required for DRM/Wayfire),
+# configures theme (`ame-theme`), locale/layouts/IME (`ame-locale`), optional
+# lock-screen passcode (`amede --set-passcode`), and checks Wayland readiness.
+#
+# Usage:
+#   ameos-setup-user [OPTIONS]
+#
+# Options:
+#   --user NAME            Target user (default: $SUDO_USER or current user)
+#   --theme NAME           amaterasu (default), sakura, or oled
+#   --preset NAME          Locale preset: ru-en (default), en-ru, ru-en-ja, en-ja, ja, en
+#   --lang LOCALE          Override locale (e.g. ru_RU.UTF-8, en_US.UTF-8, ja_JP.UTF-8)
+#   --layout LAYOUTS       Override Wayfire kb_layout (e.g. us,ru)
+#   --toggle OPTION        Override Wayfire kb_options (e.g. grp:alt_shift_toggle)
+#   --im none|fcitx5       Override input method engine
+#   --skip-video-group     Do not attempt to add user to the `video` group
+#   --require-video-group  Fail if adding to `video` group cannot be completed
+#   --set-passcode         Prompt for (or read from stdin) a lock-screen passcode
+#   --non-interactive      Do not prompt; use provided flags and defaults
+#   --dry-run              Print planned actions without changing anything
+#   -h, --help             Show this help
+set -eu
+export LC_ALL=C
+
+fail() { printf 'ameos-setup-user: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '3,/^set -eu/{ /^set -eu/d; s/^# \{0,1\}//; p; }' "$0"
+}
+
+scriptdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+
+target_user=
+theme=
+preset=
+lang_arg=
+layout_arg=
+toggle_arg=
+toggle_set=no
+im_arg=
+skip_video=no
+require_video=no
+set_passcode=no
+non_interactive=no
+dry_run=no
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --user|--theme|--preset|--lang|--layout|--toggle|--im)
+        [ "$#" -ge 2 ] || fail "missing value for $1"
+        case "$1" in
+        --user) [ -n "$2" ] || fail "empty value for $1"; target_user=$2 ;;
+        --theme) [ -n "$2" ] || fail "empty value for $1"; theme=$2 ;;
+        --preset) [ -n "$2" ] || fail "empty value for $1"; preset=$2 ;;
+        --lang) [ -n "$2" ] || fail "empty value for $1"; lang_arg=$2 ;;
+        --layout) [ -n "$2" ] || fail "empty value for $1"; layout_arg=$2 ;;
+        --toggle) toggle_arg=$2; toggle_set=yes ;;
+        --im) [ -n "$2" ] || fail "empty value for $1"; im_arg=$2 ;;
+        esac
+        shift 2
+        ;;
+    --skip-video-group) skip_video=yes; shift ;;
+    --require-video-group) require_video=yes; shift ;;
+    --set-passcode) set_passcode=yes; shift ;;
+    --non-interactive) non_interactive=yes; shift ;;
+    --dry-run) dry_run=yes; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) fail "unknown argument: $1" ;;
+    esac
+done
+
+[ "$skip_video:$require_video" != yes:yes ] || fail '--skip-video-group and --require-video-group are mutually exclusive'
+if [ "$non_interactive" = yes ] && [ "$set_passcode" = yes ]; then
+    if [ -t 0 ] || [ "${AMEOS_ASSUME_TTY:-no}" = yes ]; then
+        fail '--non-interactive --set-passcode requires piping the passcode on stdin (cannot prompt on a TTY)'
+    fi
+fi
+
+current_user=${AMEOS_CURRENT_USER:-$(id -un)}
+current_uid=${AMEOS_CURRENT_UID:-$(id -u)}
+
+if [ -z "$target_user" ]; then
+    if [ "$current_uid" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        target_user=$SUDO_USER
+    else
+        target_user=$current_user
+    fi
+fi
+
+# Strict POSIX/FreeBSD username check (no leading '-', no metacharacters, <=32 chars).
+case "$target_user" in
+''|-*|*[!a-zA-Z0-9._-]*) fail "invalid username: $target_user" ;;
+esac
+[ "${#target_user}" -le 32 ] || fail "username too long: $target_user"
+
+# Interactive wizard when connected to a TTY and not --non-interactive.
+if [ "$non_interactive" = no ] && [ -t 0 ]; then
+    printf '=== AmeOS Desktop User Setup (%s) ===\n' "$target_user"
+    if [ -z "$theme" ]; then
+        printf 'Theme [amaterasu/sakura/oled] (default: amaterasu): '
+        IFS= read -r ans || ans=
+        theme=${ans:-amaterasu}
+    fi
+    if [ -z "$preset" ] && [ -z "$lang_arg" ] && [ -z "$layout_arg" ] && [ -z "$im_arg" ]; then
+        printf 'Locale preset [ru-en/en-ru/ru-en-ja/en-ja/ja/en] (default: ru-en): '
+        IFS= read -r ans || ans=
+        preset=${ans:-ru-en}
+    fi
+    if [ "$set_passcode" = no ] && [ "$dry_run" = no ]; then
+        printf 'Configure lock-screen passcode now? [y/N]: '
+        IFS= read -r ans || ans=
+        case "$ans" in
+        y|Y|yes|YES) set_passcode=yes ;;
+        esac
+    fi
+fi
+
+[ -n "$theme" ] || theme=amaterasu
+if [ -z "$preset" ] && [ -z "$lang_arg" ] && [ -z "$layout_arg" ] && [ "$toggle_set" = no ] && [ -z "$im_arg" ]; then
+    preset=ru-en
+fi
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+theme=$(lower "$theme")
+case "$theme" in
+amaterasu|sakura|oled) ;;
+*) fail "invalid --theme (expected amaterasu, sakura, or oled): $theme" ;;
+esac
+
+if [ -n "$preset" ]; then
+    case "$preset" in
+    ru-en|en-ru|ru-en-ja|en-ja|ja|en) ;;
+    *) fail "invalid --preset: $preset" ;;
+    esac
+fi
+
+if [ -n "$lang_arg" ]; then
+    case "$lang_arg" in
+    [A-Za-z][A-Za-z]_[A-Za-z][A-Za-z].UTF-8|[A-Za-z][A-Za-z][A-Za-z]_[A-Za-z][A-Za-z].UTF-8) ;;
+    *) fail "invalid --lang: $lang_arg" ;;
+    esac
+fi
+
+if [ -n "$layout_arg" ]; then
+    case "$layout_arg" in
+    ''|,*|*,|*,,*|*[!a-z0-9_,]*) fail "invalid --layout: $layout_arg" ;;
+    esac
+fi
+
+if [ "$toggle_set" = yes ]; then
+    case "$toggle_arg" in
+    '') ;;
+    *[!a-zA-Z0-9_:,-]*) fail "invalid --toggle: $toggle_arg" ;;
+    esac
+fi
+
+if [ -n "$im_arg" ]; then
+    case "$im_arg" in
+    none|fcitx5) ;;
+    *) fail "invalid --im (expected none or fcitx5): $im_arg" ;;
+    esac
+fi
+
+find_helper() {
+    override=$1
+    name=$2
+    if [ -n "$override" ]; then
+        [ -x "$override" ] || [ -f "$override" ] || fail "helper not found: $override"
+        printf '%s' "$override"
+    elif [ -x "$scriptdir/$name" ]; then
+        printf '%s' "$scriptdir/$name"
+    elif command -v "$name" >/dev/null 2>&1; then
+        command -v "$name"
+    else
+        printf ''
+    fi
+}
+
+theme_bin=$(find_helper "${AMEOS_THEME_BIN:-}" ame-theme)
+locale_bin=$(find_helper "${AMEOS_LOCALE_BIN:-}" ame-locale)
+amede_bin=$(find_helper "${AMEOS_AMEDE_BIN:-}" amede)
+
+[ -n "$theme_bin" ] || fail 'ame-theme not found in PATH or script directory'
+[ -n "$locale_bin" ] || fail 'ame-locale not found in PATH or script directory'
+
+resolve_user_home() {
+    user=$1
+    if [ -n "${AMEOS_TARGET_HOME:-}" ]; then
+        printf '%s' "$AMEOS_TARGET_HOME"
+        return 0
+    fi
+    home_path=
+    if command -v pw >/dev/null 2>&1; then
+        home_path=$(pw usershow "$user" 2>/dev/null | awk -F: 'NR == 1 { print $9 }')
+    fi
+    if [ -z "$home_path" ] && command -v getent >/dev/null 2>&1; then
+        home_path=$(getent passwd "$user" 2>/dev/null | awk -F: 'NR == 1 { print $6 }')
+    fi
+    if [ -z "$home_path" ] && [ -r /etc/passwd ]; then
+        home_path=$(awk -F: -v u="$user" '$1 == u { print $6; exit }' /etc/passwd)
+    fi
+    [ -n "$home_path" ] || fail "could not determine home directory for user: $user"
+    printf '%s' "$home_path"
+}
+
+# Resolve target user's home directory when configuring another user as root,
+# avoiding FreeBSD `su -m` inheriting root's HOME and XDG_* paths.
+run_as_target() {
+    if [ "$target_user" = "$current_user" ]; then
+        "$@"
+        return $?
+    fi
+    [ "$current_uid" -eq 0 ] || fail "must be root to configure another user ($target_user)"
+    target_home=$(resolve_user_home "$target_user")
+    target_home=${target_home%/}
+    if [ -n "${AMEOS_RUN_AS_USER:-}" ]; then
+        env -u XDG_RUNTIME_DIR \
+            HOME="$target_home" \
+            USER="$target_user" \
+            LOGNAME="$target_user" \
+            XDG_CONFIG_HOME="$target_home/.config" \
+            XDG_CACHE_HOME="$target_home/.cache" \
+            XDG_DATA_HOME="$target_home/.local/share" \
+            "$AMEOS_RUN_AS_USER" "$target_user" "$@"
+        return $?
+    fi
+    su -m "$target_user" -c 'home=$1; user=$2; shift 2; exec env -u XDG_RUNTIME_DIR HOME="$home" USER="$user" LOGNAME="$user" XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache" XDG_DATA_HOME="$home/.local/share" "$@"' \
+        -- _ "$target_home" "$target_user" "$@"
+}
+
+printf 'ameos-setup-user: user=%s theme=%s preset=%s\n' \
+    "$target_user" "$theme" "${preset:-custom}"
+[ "$dry_run" = no ] || printf 'ameos-setup-user: dry-run mode — no changes will be written\n'
+
+# ── Step 1: FreeBSD `video` group membership (for DRM/KMS + Wayfire) ─────────
+video_status=skipped
+if [ "$skip_video" = no ]; then
+    user_groups=$(id -Gn "$target_user" 2>/dev/null || true)
+    case " $user_groups " in
+    *' video '*)
+        video_status=already-member
+        printf '  [ok] %s is already in group video\n' "$target_user"
+        ;;
+    *)
+        if [ "$dry_run" = yes ]; then
+            video_status=would-add
+            printf '  [plan] would run: pw groupmod video -m %s\n' "$target_user"
+        elif [ "$current_uid" -eq 0 ] && command -v pw >/dev/null 2>&1; then
+            pw groupmod video -m "$target_user"
+            video_status=added
+            printf '  [ok] added %s to group video (re-login required for DRM access)\n' "$target_user"
+        else
+            video_status=needs-root
+            printf '  [warn] %s is not in group video; run as root: pw groupmod video -m %s\n' \
+                "$target_user" "$target_user" >&2
+            [ "$require_video" = no ] || fail "cannot add $target_user to group video (requires root and pw)"
+        fi
+        ;;
+    esac
+fi
+
+# ── Step 2: Synchronize theme (AmeDE, foot, Wayfire) ─────────────────────────
+if [ "$dry_run" = yes ]; then
+    printf '  [plan] would run: %s set %s\n' "$theme_bin" "$theme"
+else
+    run_as_target "$theme_bin" set "$theme"
+    printf '  [ok] theme set to %s\n' "$theme"
+fi
+
+# ── Step 3: Synchronize locale, keyboard layout, and IME ─────────────────────
+set -- "$locale_bin" set
+[ -z "$preset" ] || set -- "$@" --preset "$preset"
+[ -z "$lang_arg" ] || set -- "$@" --lang "$lang_arg"
+[ -z "$layout_arg" ] || set -- "$@" --layout "$layout_arg"
+[ "$toggle_set" != yes ] || set -- "$@" --toggle "$toggle_arg"
+[ -z "$im_arg" ] || set -- "$@" --im "$im_arg"
+
+if [ "$dry_run" = yes ]; then
+    printf '  [plan] would run:'
+    for arg in "$@"; do
+        printf ' %s' "$arg"
+    done
+    printf '\n'
+else
+    run_as_target "$@"
+    printf '  [ok] locale/input configured\n'
+fi
+
+# ── Step 4: Optional lock-screen passcode ────────────────────────────────────
+if [ "$set_passcode" = yes ]; then
+    [ -n "$amede_bin" ] || fail 'amede binary not found (required for --set-passcode)'
+    if [ "$dry_run" = yes ]; then
+        printf '  [plan] would run: %s --set-passcode\n' "$amede_bin"
+    else
+        run_as_target "$amede_bin" --set-passcode
+        printf '  [ok] lock-screen passcode updated\n'
+    fi
+fi
+
+# ── Step 5: Environment readiness summary ────────────────────────────────────
+printf 'Readiness summary:\n'
+printf '  video_group=%s\n' "$video_status"
+if [ -d "${AMEOS_DRI_DIR:-/dev/dri}" ]; then
+    printf '  drm_dri=present\n'
+else
+    printf '  drm_dri=missing (load drm-kmod / gpu driver for native Wayland)\n'
+fi
+if [ -S "${AMEOS_SEATD_SOCK:-/var/run/seatd.sock}" ]; then
+    printf '  seatd=running\n'
+else
+    printf '  seatd=stopped (enable with: service seatd enable && service seatd start)\n'
+fi
+printf 'Next step: log in as %s and run `amede-session`.\n' "$target_user"

@@ -33,8 +33,10 @@ jobs:
         run: node ameos/tests/apply-overlay.test.mjs
       - name: Check AmeDE Wayfire session
         run: node ameos/tests/amede-session.test.mjs
-      - name: Check desktop package manifest
-        run: sh ameos/scripts/check-desktop-packages.sh
+      - name: Check desktop and i18n package manifests
+        run: |
+          sh ameos/scripts/check-desktop-packages.sh
+          sh ameos/scripts/check-desktop-packages.sh --manifest ameos/packages/i18n-ja.pkglist
       - name: Check desktop package staging and build plans
         run: |
           sh ameos/scripts/stage-desktop-packages.sh --plan
@@ -46,6 +48,23 @@ jobs:
         run: node ameos/tests/ame-notify.test.mjs
       - name: Check ame-theme CLI, themes, and overlay parity
         run: node ameos/tests/ame-theme.test.mjs
+      - name: Check ame-locale CLI, i18n, and session integration
+        run: node ameos/tests/ame-locale.test.mjs
+      - name: Check ameos-setup-user onboarding wizard
+        run: node ameos/tests/ameos-setup-user.test.mjs
+      - name: Check FreeBSD .pkg recipes and staging in ameos/ports
+        run: |
+          sh ameos/ports/build-pkgs.sh --plan
+          sh ameos/ports/build-pkgs.sh --validate
+          node ameos/tests/ports-pkg.test.mjs
+      - name: Check ame-be ZFS Boot Environment helper
+        run: node ameos/tests/ame-be.test.mjs
+      - name: Check ameos-hw-report hardware validation collector
+        run: node ameos/tests/hw-report.test.mjs
+      - name: Check signify release signing helper
+        run: |
+          sh ameos/scripts/sign-release.sh --plan
+          node ameos/tests/sign-release.test.mjs
       - name: Check ame-loader rc.d script syntax
         run: sh -n ameos/overlay/etc/rc.d/ame-loader
       - name: Check ame-loader build script
@@ -53,8 +72,8 @@ jobs:
           sh -n ameos/scripts/build-loader.sh
           sh ameos/scripts/build-loader.sh --plan
 
-  rust-loader:
-    name: ame-loader (Rust)
+  rust-workspace:
+    name: Rust workspace (ame-gfx, ame-loader, amede)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,9 +83,16 @@ jobs:
           targets: x86_64-unknown-freebsd
       - name: Check Rust formatting (workspace)
         run: cargo fmt --manifest-path ameos/Cargo.toml --all -- --check
-      - name: Unit tests
-        run: cargo test --manifest-path ameos/Cargo.toml -p ame-loader
+      - name: Unit tests (ame-gfx, ame-loader)
+        run: cargo test --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader
+      - name: Unit tests (amede headless)
+        run: cargo test --manifest-path ameos/Cargo.toml -p amede --no-default-features
       - name: Clippy (host)
-        run: cargo clippy --manifest-path ameos/Cargo.toml -p ame-loader --all-targets -- -D warnings
+        run: |
+          cargo clippy --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader --all-targets -- -D warnings
+          cargo clippy --manifest-path ameos/Cargo.toml -p amede --no-default-features --all-targets -- -D warnings
       - name: Clippy (FreeBSD target)
-        run: cargo clippy --manifest-path ameos/Cargo.toml -p ame-loader --target x86_64-unknown-freebsd --all-targets -- -D warnings
+        run: |
+          cargo clippy --manifest-path ameos/Cargo.toml -p ame-gfx -p ame-loader --target x86_64-unknown-freebsd --all-targets -- -D warnings
+          cargo clippy --manifest-path ameos/Cargo.toml -p amede --no-default-features --target x86_64-unknown-freebsd --all-targets -- -D warnings
+          cargo clippy --manifest-path ameos/Cargo.toml -p amede --target x86_64-unknown-freebsd --all-targets -- -D warnings
