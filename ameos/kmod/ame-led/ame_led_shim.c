@@ -47,9 +47,11 @@ ame_kmod_panic(void)
 
 static struct ame_led_state led;
 static struct mtx led_mtx;
+static bool led_mtx_inited;
 static struct callout led_timer;
 static struct cdev *led_dev;
 static struct sysctl_ctx_list led_ctx;
+static bool led_ctx_inited;
 
 static void
 ame_led_timeout(void *arg __unused)
@@ -107,6 +109,34 @@ ame_led_status(SYSCTL_HANDLER_ARGS)
 }
 
 static int
+ame_led_cleanup(void)
+{
+	int error;
+
+	if (led_ctx_inited) {
+		error = sysctl_ctx_free(&led_ctx);
+		if (error != 0)
+			return (error);
+		led_ctx_inited = false;
+	}
+	if (led_dev != NULL) {
+		destroy_dev(led_dev);
+		led_dev = NULL;
+	}
+	if (led_mtx_inited) {
+		/* No more writers. Prevent a running callout from rearming. */
+		mtx_lock(&led_mtx);
+		ame_led_init(&led);
+		callout_stop(&led_timer);
+		mtx_unlock(&led_mtx);
+		callout_drain(&led_timer);
+		mtx_destroy(&led_mtx);
+		led_mtx_inited = false;
+	}
+	return (0);
+}
+
+static int
 ame_led_load(void)
 {
 	struct make_dev_args args;
@@ -114,9 +144,11 @@ ame_led_load(void)
 	int error;
 
 	mtx_init(&led_mtx, "ame_led", NULL, MTX_DEF);
+	led_mtx_inited = true;
 	callout_init_mtx(&led_timer, &led_mtx, 0);
 	ame_led_init(&led);
 	sysctl_ctx_init(&led_ctx);
+	led_ctx_inited = true;
 	node = SYSCTL_ADD_NODE(&led_ctx, SYSCTL_STATIC_CHILDREN(_dev), OID_AUTO,
 	    "ame_led", CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, "Virtual LED");
 	error = ENOMEM;
@@ -135,32 +167,18 @@ ame_led_load(void)
 	if (error == 0)
 		return (0);
 fail:
-	sysctl_ctx_free(&led_ctx);
-	mtx_destroy(&led_mtx);
+	(void)ame_led_cleanup();
 	return (error);
 }
 
 static int
 ame_led_modevent(module_t mod __unused, int event, void *arg __unused)
 {
-	int error;
-
 	switch (event) {
 	case MOD_LOAD:
 		return (ame_led_load());
 	case MOD_UNLOAD:
-		error = sysctl_ctx_free(&led_ctx);
-		if (error != 0)
-			return (error);
-		destroy_dev(led_dev);
-		/* No more writers. Prevent a running callout from rearming. */
-		mtx_lock(&led_mtx);
-		ame_led_init(&led);
-		callout_stop(&led_timer);
-		mtx_unlock(&led_mtx);
-		callout_drain(&led_timer);
-		mtx_destroy(&led_mtx);
-		return (0);
+		return (ame_led_cleanup());
 	default:
 		return (EOPNOTSUPP);
 	}

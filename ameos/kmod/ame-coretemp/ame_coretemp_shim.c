@@ -7,7 +7,6 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
-#include <sys/devctl.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/module.h>
@@ -51,7 +50,6 @@ struct ame_coretemp_softc {
 	struct sysctl_ctx_list ctx;
 	struct sx lock;
 	int32_t	tjmax;
-	int	throttle_log;
 };
 
 enum sensor {
@@ -87,31 +85,12 @@ ame_coretemp_probe(device_t dev)
 }
 
 static int
-ame_coretemp_status(struct ame_coretemp_softc *sc, u_int op, uint64_t *value)
+ame_coretemp_read_msr_cpu(device_t dev, u_int msr_addr, uint64_t *value)
 {
-	/* A guest may advertise DTS but fault on reads or writes. */
-	return (x86_msr_op(MSR_THERM_STATUS, MSR_OP_RENDEZVOUS_ONE |
-	    MSR_OP_CPUID(device_get_unit(sc->dev)) | MSR_OP_SAFE | op, 0,
-	    value));
-}
-
-static void
-ame_coretemp_notify(struct ame_coretemp_softc *sc, uint64_t msr)
-{
-	struct ame_coretemp_reading reading;
-	char temp[16];
-
-	/*
-	 * Like coretemp_get_val_sysctl, use the raw delta for devctl even
-	 * when the valid bit is clear. The sysctl still reports -1.
-	 */
-	if (ame_coretemp_decode_msr(msr | (1ULL << 31), sc->tjmax,
-	    &reading) != 0)
-		return;
-	device_printf(sc->dev,
-	    "critical temperature detected, suggest system shutdown\n");
-	snprintf(temp, sizeof(temp), "%d", reading.temp_dk);
-	devctl_notify("ame_coretemp", "Thermal", temp, "notify=0xcc");
+	/* Target the attached CPU explicitly and use MSR_OP_SAFE to avoid GPF. */
+	return (x86_msr_op(msr_addr, MSR_OP_RENDEZVOUS_ONE |
+	    MSR_OP_CPUID(device_get_unit(dev)) | MSR_OP_SAFE | MSR_OP_READ,
+	    0, value));
 }
 
 static int
@@ -122,27 +101,19 @@ ame_coretemp_sysctl(SYSCTL_HANDLER_ARGS)
 	uint64_t msr;
 	int error, val;
 
-	/* Serialize hardware acknowledgement and the software latch. */
-	sx_xlock(&sc->lock);
-	error = ame_coretemp_status(sc, MSR_OP_READ, &msr);
+	/*
+	 * Operate strictly read-only on MSR_THERM_STATUS so loading
+	 * `ame_coretemp` alongside stock `coretemp(4)` never clears or steals
+	 * hardware throttle / critical event latches owned by stock coretemp.
+	 */
+	sx_slock(&sc->lock);
+	error = ame_coretemp_read_msr_cpu(sc->dev, MSR_THERM_STATUS, &msr);
 	if (error == 0)
 		error = ame_coretemp_decode_msr(msr, sc->tjmax, &reading);
-	if (error != 0) {
-		sx_xunlock(&sc->lock);
-		return (error);
-	}
-	if (reading.clear_msr) {
-		sc->throttle_log = 1;
-		error = ame_coretemp_status(sc, MSR_OP_WRITE, NULL);
-	}
-	val = sc->throttle_log;
-	sx_xunlock(&sc->lock);
-
-	/* Stock coretemp's throttle_log handler only acknowledges events. */
-	if (arg2 != THROTTLE_LOG && reading.critical_event)
-		ame_coretemp_notify(sc, msr);
+	sx_sunlock(&sc->lock);
 	if (error != 0)
 		return (error);
+
 	switch (arg2) {
 	case TEMPERATURE:
 		val = reading.temp_dk;
@@ -157,23 +128,13 @@ ame_coretemp_sysctl(SYSCTL_HANDLER_ARGS)
 		val = reading.tjmax_dk;
 		break;
 	case THROTTLE_LOG:
+		val = reading.clear_msr ? 1 : 0;
 		break;
 	default:
 		return (EINVAL);
 	}
 
-	error = sysctl_handle_int(oidp, &val, 0, req);
-	if (error != 0 || req->newptr == NULL || arg2 != THROTTLE_LOG)
-		return (error);
-	error = ame_coretemp_validate_throttle_write(val);
-	if (error != 0)
-		return (error);
-	sx_xlock(&sc->lock);
-	error = ame_coretemp_status(sc, MSR_OP_WRITE, NULL);
-	if (error == 0)
-		sc->throttle_log = 0;
-	sx_xunlock(&sc->lock);
-	return (error);
+	return (sysctl_handle_int(oidp, &val, 0, req));
 }
 
 static int
@@ -214,11 +175,13 @@ ame_coretemp_attach(device_t dev)
 	sc->dev = dev;
 	model = CPUID_TO_MODEL(cpu_id);
 	step = CPUID_TO_STEPPING(cpu_id);
-	/* Probe only the applicable register, including the undocumented one. */
+	/* Probe only the applicable register on the target CPU being attached. */
 	if (model == 0xe || (model == 0xf && step >= 2))
-		have_ext = rdmsr_safe(MSR_IA32_EXT_CONFIG, &ext) == 0;
+		have_ext = ame_coretemp_read_msr_cpu(dev, MSR_IA32_EXT_CONFIG,
+		    &ext) == 0;
 	else if (model != 0x17 && model != 0x1c)
-		have_target = rdmsr_safe(MSR_IA32_TEMPERATURE_TARGET, &target) == 0;
+		have_target = ame_coretemp_read_msr_cpu(dev,
+		    MSR_IA32_TEMPERATURE_TARGET, &target) == 0;
 	error = ame_coretemp_resolve_tjmax(model, step, have_ext, ext,
 	    have_target, target, &sc->tjmax, &warning);
 	if (error != 0)
@@ -247,9 +210,9 @@ ame_coretemp_attach(device_t dev)
 			goto fail;
 	}
 	if (SYSCTL_ADD_PROC(&sc->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
-	    "throttle_log", CTLTYPE_INT | CTLFLAG_MPSAFE | CTLFLAG_RW,
+	    "throttle_log", CTLTYPE_INT | CTLFLAG_MPSAFE | CTLFLAG_RD,
 	    sc, THROTTLE_LOG, ame_coretemp_sysctl, "I",
-	    "Thermal trip (write 0 to clear)") == NULL)
+	    "Hardware thermal trip log bit (read-only observer)") == NULL)
 		goto fail;
 	return (0);
 fail:

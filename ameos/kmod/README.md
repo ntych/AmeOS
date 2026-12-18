@@ -10,9 +10,9 @@ upstream FreeBSD проходят без конфликтов.
 | Модуль | Аналог в FreeBSD | Интерфейс в системе | Что улучшено в Rust |
 | --- | --- | --- | --- |
 | `ame_null` (`ame-null/`) | `sys/dev/null/null.c` | `/dev/ame/null`, `/dev/ame/zero`, `/dev/ame/full` | Безопасные ограничения чанков `zero_read`, строгий разбор `ioctl` и `kqfilter` |
-| `ame_backlight` (`ame-backlight/`) | `sys/dev/backlight/backlight.c` | `/dev/ame/backlight0`, `dev.ame_backlight.brightness` (ABI `backlight(8)`) | Исправлена ошибка апстрима (`backlight.c:62,94` с неинициализированным `error` на неизвестный `ioctl` → детерминированный `ENOIOCTL`), валидация `0..=100` и привязка к дискретным уровням |
+| `ame_backlight` (`ame-backlight/`) | `sys/dev/backlight/backlight.c` | `/dev/ame/backlight0`, `dev.ame_backlight.{brightness,nlevels}`, tunable `dev.ame_backlight.levels` (ABI `backlight(8)`) | Исправлена ошибка апстрима (`backlight.c:62,94` с неинициализированным `error` на неизвестный `ioctl` → детерминированный `ENOIOCTL`), валидация `0..=100` и привязка к дискретным уровням через `ame_backlight_set_levels` |
 | `ame_led` (`ame-led/`) | `sys/dev/led/led.c` | `/dev/ame/led/status`, `dev.ame_led.status` | Фиксированный буфер без динамических `sbuf`-аллокаций, полная поддержка `0`/`1`/`f`/`d`/`s`/`m` (Морзе) и 10 Гц автомата; исправлен баг апстрима `led.c:172` (`*s <= 'u'` → строго `b'u'`) |
-| `ame_coretemp` (`ame-coretemp/`) | `sys/dev/coretemp/coretemp.c` | `dev.cpu.N.ame_coretemp.{temperature,delta,resolution,tjmax,throttle_log}` | Чистый `#![no_std]` декодер Intel DTS/PECI (`TjMax`, децикельвины, троттлинг и критические события `devctl`) без риска переполнений |
+| `ame_coretemp` (`ame-coretemp/`) | `sys/dev/coretemp/coretemp.c` | `dev.cpu.N.ame_coretemp.{temperature,delta,resolution,tjmax,throttle_log}` | Чистый `#![no_std]` декодер Intel DTS/PECI (`TjMax`, децикельвины, троттлинг) в безопасном read-only режиме наблюдения без перехвата аппаратных защёлок штатного `coretemp(4)` |
 
 Все устройства используют пространство имён `ame_*` / `/dev/ame/*`, поэтому
 загрузка модулей через `kldload` безопасна и не конфликтует со встроенными
@@ -34,7 +34,7 @@ rustc --target x86_64-unknown-none --crate-type=lib --emit=obj --edition=2021 -O
 Автотест `ameos/tests/kmod.test.mjs` разбирает скомпилированные ELF64 `.o` и
 проверяет:
 - формат `ELF64 LE ET_REL EM_X86_64`;
-- **отсутствие** релокаций `R_X86_64_32` (несовместимых с `KERNBASE`);
+- строгое соответствие релокаций белому списку загрузчика FreeBSD (`sys/amd64/amd64/elf_machdep.c:elf_reloc_internal()` — запрещены `R_X86_64_GOTPCREL`, `R_X86_64_32` и др.);
 - **отсутствие** неразрешённых зависимостей на `core::panicking::*` / `std::*` / `_Unwind_*`;
 - наличие всех экспортируемых C ABI символов.
 

@@ -170,8 +170,9 @@ impl AmeBacklightState {
 
     pub fn get_status(&self, out: &mut BacklightProps) {
         out.brightness = self.brightness;
-        out.nlevels = self.nlevels.min(BACKLIGHT_MAX_LEVELS as u32);
-        out.levels = self.levels;
+        let count = (self.nlevels as usize).min(BACKLIGHT_MAX_LEVELS);
+        out.nlevels = count as u32;
+        copy_u32_array(&self.levels, &mut out.levels);
     }
 
     /// Validate and update brightness (`0..=100`). Returns `Ok(true)` if the
@@ -183,8 +184,9 @@ impl AmeBacklightState {
         }
         let target = self.snap_level(props.brightness);
         props.brightness = target;
-        props.nlevels = self.nlevels.min(BACKLIGHT_MAX_LEVELS as u32);
-        props.levels = self.levels;
+        let count = (self.nlevels as usize).min(BACKLIGHT_MAX_LEVELS);
+        props.nlevels = count as u32;
+        copy_u32_array(&self.levels, &mut props.levels);
         if target == self.brightness {
             return Ok(false);
         }
@@ -193,12 +195,34 @@ impl AmeBacklightState {
     }
 
     pub fn get_info(&self, out: &mut BacklightInfo) {
-        out.name = self.name;
+        copy_u8_array(&self.name, &mut out.name);
         out.kind = self.kind;
     }
 }
 
-/// C ABI: initialize a backlight device state with a NUL-safe name.
+#[inline(never)]
+fn copy_u32_array(src: &[u32; BACKLIGHT_MAX_LEVELS], dst: &mut [u32; BACKLIGHT_MAX_LEVELS]) {
+    let mut i = 0usize;
+    while i < BACKLIGHT_MAX_LEVELS {
+        if let (Some(&v), Some(slot)) = (src.get(i), dst.get_mut(i)) {
+            *slot = v;
+        }
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn copy_u8_array(src: &[u8; BACKLIGHT_MAX_NAME_LEN], dst: &mut [u8; BACKLIGHT_MAX_NAME_LEN]) {
+    let mut i = 0usize;
+    while i < BACKLIGHT_MAX_NAME_LEN {
+        if let (Some(&v), Some(slot)) = (src.get(i), dst.get_mut(i)) {
+            *slot = v;
+        }
+        i += 1;
+    }
+}
+
+/// C ABI: initialize a backlight device state in place with a NUL-safe name.
 ///
 /// # Safety
 /// `state` must be valid for writes (or null to return `EINVAL`). If `name_ptr`
@@ -212,17 +236,64 @@ pub unsafe extern "C" fn ame_backlight_init(
     name_ptr: *const u8,
     name_len: usize,
 ) -> i32 {
-    if state.is_null() {
+    let Some(st) = state.as_mut() else {
         return EINVAL;
+    };
+    st.brightness = if initial_brightness > 100 {
+        100
+    } else {
+        initial_brightness
+    };
+    st.nlevels = 0;
+    let mut i = 0usize;
+    while i < BACKLIGHT_MAX_LEVELS {
+        if let Some(slot) = st.levels.get_mut(i) {
+            *slot = 0;
+        }
+        i += 1;
     }
-    let mut st = AmeBacklightState::new(initial_brightness, kind);
+    st.kind = if kind == BACKLIGHT_TYPE_KEYBOARD {
+        BACKLIGHT_TYPE_KEYBOARD
+    } else {
+        BACKLIGHT_TYPE_PANEL
+    };
     if !name_ptr.is_null() && name_len > 0 {
         let clamped = name_len.min(BACKLIGHT_MAX_NAME_LEN);
         let slice = core::slice::from_raw_parts(name_ptr, clamped);
         st.set_name(slice);
+    } else {
+        st.set_name(&[]);
     }
-    *state = st;
     0
+}
+
+/// C ABI: configure optional discrete hardware brightness levels (`0..=100`).
+/// Passing `nlevels == 0` clears the discrete level table (continuous 0..=100).
+///
+/// # Safety
+/// `state` must point to an initialized `AmeBacklightState`. When `nlevels > 0`,
+/// `levels` must be non-null and valid for reads of `nlevels` `u32` values.
+#[no_mangle]
+pub unsafe extern "C" fn ame_backlight_set_levels(
+    state: *mut AmeBacklightState,
+    levels: *const u32,
+    nlevels: usize,
+) -> i32 {
+    let Some(st) = state.as_mut() else {
+        return EINVAL;
+    };
+    if nlevels == 0 {
+        let _ = st.set_levels(&[]);
+        return 0;
+    }
+    if levels.is_null() || nlevels > BACKLIGHT_MAX_LEVELS {
+        return EINVAL;
+    }
+    let slice = core::slice::from_raw_parts(levels, nlevels);
+    match st.set_levels(slice) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
 }
 
 /// C ABI: dispatch `BACKLIGHTGETSTATUS`, `BACKLIGHTUPDATESTATUS`, or
@@ -394,10 +465,24 @@ mod tests {
     }
 
     #[test]
-    fn discrete_levels_snap_to_nearest_valid_step() {
+    fn discrete_levels_snap_to_nearest_valid_step_via_ffi() {
         let mut st = AmeBacklightState::new(50, BACKLIGHT_TYPE_KEYBOARD);
-        assert_eq!(st.set_levels(&[0, 25, 50, 75, 100]), Ok(()));
-        assert_eq!(st.set_levels(&[0, 120]), Err(EINVAL));
+        let table = [0u32, 25, 50, 75, 100];
+        let bad = [0u32, 120];
+        unsafe {
+            assert_eq!(
+                ame_backlight_set_levels(&mut st, bad.as_ptr(), bad.len()),
+                EINVAL
+            );
+            assert_eq!(
+                ame_backlight_set_levels(&mut st, core::ptr::null(), 2),
+                EINVAL
+            );
+            assert_eq!(
+                ame_backlight_set_levels(&mut st, table.as_ptr(), table.len()),
+                0
+            );
+        }
 
         let mut props = BacklightProps::zeroed();
         props.brightness = 68;
@@ -405,6 +490,11 @@ mod tests {
         assert_eq!(props.brightness, 75);
         assert_eq!(props.nlevels, 5);
         assert_eq!(st.brightness, 75);
+
+        unsafe {
+            assert_eq!(ame_backlight_set_levels(&mut st, core::ptr::null(), 0), 0);
+        }
+        assert_eq!(st.nlevels, 0);
     }
 
     #[test]

@@ -10,7 +10,9 @@
 #include <sys/conf.h>
 #include <sys/uio.h>
 #include <sys/kernel.h>
+#include <sys/lock.h>
 #include <sys/module.h>
+#include <sys/mutex.h>
 #include <sys/disk.h>
 #include <sys/filio.h>
 #include <sys/event.h>
@@ -54,12 +56,38 @@ ame_kmod_panic(void)
 static struct cdev *ame_full_dev;
 static struct cdev *ame_null_dev;
 static struct cdev *ame_zero_dev;
+static struct mtx ame_kq_mtx;
+static bool ame_kq_mtx_inited;
+static bool ame_kq_unloading;
+static u_int ame_active_knotes;
 
 static d_read_t ame_null_cdev_read;
 static d_read_t ame_zero_cdev_read;
 static d_write_t ame_cdev_write;
 static d_ioctl_t ame_cdev_ioctl;
 static d_kqfilter_t ame_cdev_kqfilter;
+
+static void
+ame_knote_detach(struct knote *kn __unused)
+{
+	mtx_lock(&ame_kq_mtx);
+	if (ame_active_knotes > 0)
+		ame_active_knotes--;
+	mtx_unlock(&ame_kq_mtx);
+}
+
+static int
+ame_knote_copy(struct knote *kn __unused, struct proc *p1 __unused)
+{
+	mtx_lock(&ame_kq_mtx);
+	if (ame_kq_unloading) {
+		mtx_unlock(&ame_kq_mtx);
+		return (ENXIO);
+	}
+	ame_active_knotes++;
+	mtx_unlock(&ame_kq_mtx);
+	return (0);
+}
 
 static int
 ame_one_ev(struct knote *kn __unused, long hint __unused)
@@ -75,14 +103,16 @@ ame_zero_ev(struct knote *kn __unused, long hint __unused)
 
 static const struct filterops ame_one_fop = {
 	.f_isfd =	1,
+	.f_detach =	ame_knote_detach,
 	.f_event =	ame_one_ev,
-	.f_copy =	knote_triv_copy,
+	.f_copy =	ame_knote_copy,
 };
 
 static const struct filterops ame_zero_fop = {
 	.f_isfd =	1,
+	.f_detach =	ame_knote_detach,
 	.f_event =	ame_zero_ev,
-	.f_copy =	knote_triv_copy,
+	.f_copy =	ame_knote_copy,
 };
 
 static struct cdevsw ame_full_cdevsw = {
@@ -217,7 +247,45 @@ ame_cdev_kqfilter(struct cdev *dev, struct knote *kn)
 	error = ame_null_kqfilter(ame_dev_tag(dev), filter_tag, &fop);
 	if (error != 0)
 		return (error);
+	mtx_lock(&ame_kq_mtx);
+	if (ame_kq_unloading) {
+		mtx_unlock(&ame_kq_mtx);
+		return (ENXIO);
+	}
+	ame_active_knotes++;
+	mtx_unlock(&ame_kq_mtx);
 	kn->kn_fop = (fop == AME_FOP_ONE) ? &ame_one_fop : &ame_zero_fop;
+	return (0);
+}
+
+static int
+ame_null_cleanup(void)
+{
+	if (ame_kq_mtx_inited) {
+		mtx_lock(&ame_kq_mtx);
+		if (ame_active_knotes > 0) {
+			mtx_unlock(&ame_kq_mtx);
+			return (EBUSY);
+		}
+		ame_kq_unloading = true;
+		mtx_unlock(&ame_kq_mtx);
+	}
+	if (ame_zero_dev != NULL) {
+		destroy_dev(ame_zero_dev);
+		ame_zero_dev = NULL;
+	}
+	if (ame_null_dev != NULL) {
+		destroy_dev(ame_null_dev);
+		ame_null_dev = NULL;
+	}
+	if (ame_full_dev != NULL) {
+		destroy_dev(ame_full_dev);
+		ame_full_dev = NULL;
+	}
+	if (ame_kq_mtx_inited) {
+		mtx_destroy(&ame_kq_mtx);
+		ame_kq_mtx_inited = false;
+	}
 	return (0);
 }
 
@@ -231,6 +299,11 @@ ame_null_modevent(module_t mod __unused, int type, void *data __unused)
 	case MOD_LOAD:
 		if (bootverbose)
 			printf("ame_null: <Rust full, null, zero devices>\n");
+		mtx_init(&ame_kq_mtx, "ame_null kq", NULL, MTX_DEF);
+		ame_kq_mtx_inited = true;
+		ame_kq_unloading = false;
+		ame_active_knotes = 0;
+
 		make_dev_args_init(&args);
 		args.mda_flags = MAKEDEV_CHECKNAME | MAKEDEV_WAITOK;
 		args.mda_uid = UID_ROOT;
@@ -239,37 +312,28 @@ ame_null_modevent(module_t mod __unused, int type, void *data __unused)
 
 		args.mda_devsw = &ame_full_cdevsw;
 		error = make_dev_s(&args, &ame_full_dev, "ame/full");
-		if (error != 0)
+		if (error != 0) {
+			(void)ame_null_cleanup();
 			return (error);
+		}
 
 		args.mda_devsw = &ame_null_cdevsw;
 		error = make_dev_s(&args, &ame_null_dev, "ame/null");
 		if (error != 0) {
-			destroy_dev(ame_full_dev);
-			ame_full_dev = NULL;
+			(void)ame_null_cleanup();
 			return (error);
 		}
 
 		args.mda_devsw = &ame_zero_cdevsw;
 		error = make_dev_s(&args, &ame_zero_dev, "ame/zero");
 		if (error != 0) {
-			destroy_dev(ame_null_dev);
-			destroy_dev(ame_full_dev);
-			ame_null_dev = NULL;
-			ame_full_dev = NULL;
+			(void)ame_null_cleanup();
 			return (error);
 		}
 		break;
 
 	case MOD_UNLOAD:
-		if (ame_zero_dev != NULL)
-			destroy_dev(ame_zero_dev);
-		if (ame_null_dev != NULL)
-			destroy_dev(ame_null_dev);
-		if (ame_full_dev != NULL)
-			destroy_dev(ame_full_dev);
-		ame_zero_dev = ame_null_dev = ame_full_dev = NULL;
-		break;
+		return (ame_null_cleanup());
 
 	case MOD_SHUTDOWN:
 		break;

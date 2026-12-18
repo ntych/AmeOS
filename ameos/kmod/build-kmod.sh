@@ -125,6 +125,9 @@ build_rust_obj() {
         -C code-model=kernel \
         -C relocation-model=static \
         -C force-unwind-tables=no \
+        -C llvm-args=-disable-memcpy-idiom \
+        -C llvm-args=-max-store-memcpy=256 \
+        -C llvm-args=-max-store-memset=256 \
         --cfg kmod \
         "$src_rs" \
         -o "$dest_obj"

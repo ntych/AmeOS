@@ -31,7 +31,7 @@ const MODULES = [
   {
     dir: 'ame-backlight',
     cname: 'ame_backlight',
-    exports: ['ame_backlight_init', 'ame_backlight_ioctl', 'ame_backlight_current'],
+    exports: ['ame_backlight_init', 'ame_backlight_set_levels', 'ame_backlight_ioctl', 'ame_backlight_current'],
   },
   {
     dir: 'ame-led',
@@ -49,6 +49,20 @@ const MODULES = [
     ],
   },
 ];
+
+// Only relocation types accepted by FreeBSD `sys/amd64/amd64/elf_machdep.c:elf_reloc_internal()`.
+// In particular, `R_X86_64_GOTPCREL` (9), `R_X86_64_32` (10), and GOTPCRELX (41/42) are rejected by kldload.
+const FREEBSD_AMD64_SUPPORTED_RELOCS = new Set([
+  0,  // R_X86_64_NONE
+  1,  // R_X86_64_64
+  2,  // R_X86_64_PC32
+  4,  // R_X86_64_PLT32
+  6,  // R_X86_64_GLOB_DAT
+  7,  // R_X86_64_JMP_SLOT
+  8,  // R_X86_64_RELATIVE
+  11, // R_X86_64_32S
+  37, // R_X86_64_IRELATIVE
+]);
 
 // Only FreeBSD kernel builtins and our C shim panic trampoline may remain UNDEF.
 const ALLOWED_UNDEF = new Set([
@@ -112,16 +126,15 @@ function inspectKernelElf64(filePath, expectedExports) {
     });
   }
 
-  // Check relocations (SHT_RELA = 4): R_X86_64_32 (type 10) is illegal in mcmodel=kernel!
+  // Check relocations (SHT_RELA = 4): enforce FreeBSD amd64 KLD loader's exact allowlist!
   for (const sec of sections) {
     if (sec.type !== 4 || sec.entsize < 24) continue;
     for (let pos = 0; pos + sec.entsize <= sec.size; pos += sec.entsize) {
       const rInfo = buf.readBigUInt64LE(sec.offset + pos + 8);
       const rType = Number(rInfo & 0xffffffffn);
-      assert.notEqual(
-        rType,
-        10,
-        `${filePath}: found R_X86_64_32 relocation incompatible with FreeBSD amd64 -mcmodel=kernel`,
+      assert.ok(
+        FREEBSD_AMD64_SUPPORTED_RELOCS.has(rType),
+        `${filePath}: unsupported ELF64 relocation type ${rType} (rejected by FreeBSD amd64 elf_reloc_internal)`,
       );
     }
   }
@@ -227,7 +240,7 @@ try {
 
   const rustc = findKernelRustc();
   if (rustc) {
-    check('all 4 Rust drivers emit valid kernel-mode ELF64 .o objects (zero R_X86_64_32, zero libcore UNDEF)', () => {
+    check('all 4 Rust drivers emit valid kernel-mode ELF64 .o objects (FreeBSD amd64 reloc allowlist, zero libcore UNDEF)', () => {
       const out = path.join(temp, 'obj-out');
       const r = run([script, '--build-obj', '--outdir', posix(out), '--rustc', posix(rustc)]);
       assert.equal(r.status, 0, r.stderr);
