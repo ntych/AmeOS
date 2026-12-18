@@ -174,9 +174,23 @@ sh ameos/scripts/check-native.sh --workdir /var/tmp/ameos-native-001
 одной утилиты и инструментов создания образов; она не заменяет `buildworld`,
 сборку ядра, установку или проверку загрузки. Созданный образ не загрузочный.
 
-Контрольные суммы подтверждают целостность, но не подлинность. Подпись образов
-нужно добавить до публичного распространения. Для строгой воспроизводимости
-ещё предстоит сравнить две сборки и зафиксировать версию хоста/toolchain.
+Контрольные суммы подтверждают целостность. Для криптографической подписи и
+проверки подлинности релизов используется `signify(1)` (`ameos/scripts/sign-release.sh`
+и опция `--sign-key PATH` в `build-release.sh`):
+
+```sh
+# Создать пару ключей release signing (один раз, хранить .sec отдельно)
+sh ameos/scripts/sign-release.sh --keygen --seckey /secure/ameos-0.3.sec --pubkey /secure/ameos-0.3.pub
+
+# Подписать контрольные суммы прямо во время сборки релиза
+sh ameos/scripts/build-release.sh --profile desktop-amd64 --sign-key /secure/ameos-0.3.sec --workdir /var/tmp/ameos-desktop-signed
+
+# Проверить подпись и хеши артефактов на клиентской машине
+sh ameos/scripts/sign-release.sh --verify --pubkey /secure/ameos-0.3.pub --artifacts-dir /var/tmp/ameos-desktop-signed/artifacts
+```
+
+Для строгой воспроизводимости ещё предстоит сравнить две сборки и зафиксировать
+версию хоста/toolchain.
 
 ## Профиль `desktop-amd64` и автоматическая интеграция пакетов
 
