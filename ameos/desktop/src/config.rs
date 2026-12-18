@@ -33,6 +33,7 @@ fn load_theme_from(dir: &std::path::Path) -> Option<Theme> {
 }
 
 /// Saves the current theme selection. Silently ignores failures (best-effort).
+#[cfg_attr(not(feature = "window"), allow(dead_code))]
 pub fn save_theme(theme: Theme) {
     let Some(dir) = config_dir() else { return };
     let _ = save_theme_to(&dir, theme);

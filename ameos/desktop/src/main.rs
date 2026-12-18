@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: BSD-2-Clause
 mod config;
+mod lock;
+mod notifications;
 mod scene;
 mod wallpaper;
 #[cfg(feature = "window")]
 mod window;
 
+use notifications::Urgency;
 use scene::{Scene, Theme};
 use std::{
     error::Error,
     fs::File,
     io::BufWriter,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 fn main() {
@@ -23,6 +27,8 @@ fn main() {
 fn run() -> Result<(), Box<dyn Error>> {
     let mut theme = config::load_theme().unwrap_or(Theme::Amaterasu);
     let mut preview = None;
+    let mut preview_notify = false;
+    let mut preview_locked = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -36,16 +42,39 @@ fn run() -> Result<(), Box<dyn Error>> {
                     args.next().ok_or("--preview requires a PNG path")?,
                 ));
             }
+            Some("--preview-notify") => preview_notify = true,
+            Some("--preview-locked") => preview_locked = true,
             Some("--help" | "-h") => {
-                println!("Usage: amede [--theme amaterasu|sakura|oled] [--preview PATH.png]");
+                println!(
+                    "Usage: amede [--theme amaterasu|sakura|oled] [--preview PATH.png] [--preview-notify] [--preview-locked]"
+                );
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy()).into()),
         }
     }
     let mut scene = Scene::new(theme)?;
+    let now = Instant::now();
+    if preview_notify {
+        scene.notify("AmeOS", "Добро пожаловать в AmeDE", Urgency::Low, now);
+        scene.notify(
+            "Сеть",
+            "Интерфейс подключён, адрес получен по DHCP",
+            Urgency::Normal,
+            now,
+        );
+        scene.notify(
+            "Питание",
+            "Низкий заряд батареи — подключите зарядное устройство",
+            Urgency::Critical,
+            now,
+        );
+    }
+    if preview_locked {
+        scene.lock.lock(now);
+    }
     if let Some(path) = preview {
-        return save_preview(&mut scene, &path);
+        return save_preview(&mut scene, &path, now);
     }
     #[cfg(feature = "window")]
     return window::run(scene);
@@ -53,10 +82,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     Err("this build requires --preview PATH.png".into())
 }
 
-fn save_preview(scene: &mut Scene, path: &Path) -> Result<(), Box<dyn Error>> {
+fn save_preview(scene: &mut Scene, path: &Path, now: Instant) -> Result<(), Box<dyn Error>> {
     let (width, height) = (1100, 700);
     let mut pixels = vec![0; scene::pixel_count(width, height)?];
-    scene.draw(width, height, &mut pixels, None)?;
+    scene.draw(width, height, &mut pixels, None, now)?;
     let file = BufWriter::new(File::create(path)?);
     let mut encoder = png::Encoder::new(file, width, height);
     encoder.set_color(png::ColorType::Rgb);
