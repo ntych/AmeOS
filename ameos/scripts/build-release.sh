@@ -250,6 +250,36 @@ release_make install DESTDIR="$workdir/artifacts" > "$workdir/install.log" 2>&1
 # A successful command sequence must also produce the expected offline media.
 [ -s "$workdir/artifacts/$release-disc1.iso" ] || fail 'missing disc1 ISO'
 [ -s "$workdir/artifacts/$release-memstick.img" ] || fail 'missing memstick image'
+printf 'Applying overlay; log: %s/overlay.log\n' "$workdir"
+check_space
+mkdir "$workdir/overlay"
+sh "$src/ameos/scripts/apply-overlay.sh" \
+	--profile "$profile" \
+	--commit "$commit" \
+	--destdir "$workdir/overlay" > "$workdir/overlay.log" 2>&1
+# Normalize archive ownership to root:wheel (0:0) so extracting the overlay
+# tarball as root never assigns system directories to the unprivileged builder.
+overlay_tar="$workdir/artifacts/$release-overlay.tar"
+tar_ver=$(tar --version 2>/dev/null || true)
+case "$tar_ver" in
+*bsdtar*)
+	if tar --help 2>&1 | grep -q -- '--mtime'; then
+		tar --uid 0 --gid 0 --uname root --gname wheel --mtime "@$epoch" \
+			-cf "$overlay_tar" -C "$workdir/overlay" .
+	else
+		tar --uid 0 --gid 0 --uname root --gname wheel \
+			-cf "$overlay_tar" -C "$workdir/overlay" .
+	fi
+	;;
+*GNU*)
+	tar --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+		-cf "$overlay_tar" -C "$workdir/overlay" .
+	;;
+*)
+	fail 'unsupported tar implementation; cannot normalize overlay archive ownership'
+	;;
+esac
+[ -s "$overlay_tar" ] || fail 'missing overlay archive'
 (
 	cd "$workdir/artifacts"
 	sha256 "$release"-* > CHECKSUM.SHA256
