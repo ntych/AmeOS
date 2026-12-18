@@ -516,12 +516,19 @@ pub fn load_passcode_hash_from(path: &Path) -> Result<Option<SaltedHash>, String
     }
 }
 
-#[allow(dead_code)]
 pub fn save_passcode_hash_to(path: &Path, hash: &SaltedHash) -> io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("lock.hash"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -529,8 +536,38 @@ pub fn save_passcode_hash_to(path: &Path, hash: &SaltedHash) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(path)?;
-    writeln!(file, "{}", hash.format())
+    let write_res = opts
+        .open(&tmp_path)
+        .and_then(|mut file| writeln!(file, "{}", hash.format()));
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Validate `passcode`, hash it with a fresh cryptographic salt, and write it
+/// atomically (0600 on Unix) to `path`.
+pub fn set_passcode_to(path: &Path, passcode: &str) -> Result<(), String> {
+    validate_passcode(passcode)?;
+    let salt = generate_ephemeral_salt();
+    let hash = SaltedHash::from_passcode(passcode, salt);
+    save_passcode_hash_to(path, &hash)
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+/// Remove a stored passcode hash file at `path`. Returns `Ok(true)` if a file
+/// was removed, `Ok(false)` if no file existed.
+pub fn clear_passcode_at(path: &Path) -> Result<bool, String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed to remove {}: {err}", path.display())),
+    }
 }
 
 fn generate_ephemeral_salt() -> [u8; 16] {
@@ -924,6 +961,20 @@ mod tests {
         let expected = SaltedHash::from_passcode("hello", [0x42; 16]);
         save_passcode_hash_to(&valid, &expected).unwrap();
         assert_eq!(load_passcode_hash_from(&valid), Ok(Some(expected)));
+
+        // High-level set_passcode_to / clear_passcode_at round-trip
+        let managed = base.join("managed.hash");
+        assert!(set_passcode_to(&managed, "bad\npass").is_err());
+        assert!(!managed.exists());
+        assert_eq!(clear_passcode_at(&managed), Ok(false));
+        set_passcode_to(&managed, "sakura-2026").unwrap();
+        let loaded = load_passcode_hash_from(&managed)
+            .unwrap()
+            .expect("managed hash exists");
+        assert!(loaded.verify("sakura-2026"));
+        assert!(!loaded.verify("wrong"));
+        assert_eq!(clear_passcode_at(&managed), Ok(true));
+        assert_eq!(load_passcode_hash_from(&managed), Ok(None));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -2,7 +2,8 @@
 use crate::{
     lock::{IdleState, UnlockResult},
     notifications::Urgency,
-    scene::{pixel_count, Action, Layout, Scene, Theme},
+    scene::{pixel_count, Action, Layout, PowerAction, Scene, Theme},
+    status,
 };
 use std::{error::Error, num::NonZeroU32, process::Command, rc::Rc, time::Instant};
 use winit::{
@@ -21,6 +22,7 @@ pub fn run(scene: Scene) -> Result<(), Box<dyn Error>> {
         view: None,
         pointer: None,
         modifiers: Modifiers::default(),
+        should_exit: false,
         error: None,
     };
     event_loop.run_app(&mut app)?;
@@ -35,6 +37,7 @@ struct Desktop {
     view: Option<View>,
     pointer: Option<PhysicalPosition<f64>>,
     modifiers: Modifiers,
+    should_exit: bool,
     error: Option<Box<dyn Error>>,
 }
 
@@ -112,6 +115,7 @@ impl Desktop {
 
         match action {
             Some(Action::Theme(theme)) => {
+                self.scene.close_popups();
                 self.scene.theme = theme;
                 crate::config::save_theme(theme);
                 self.scene.notify(
@@ -121,9 +125,30 @@ impl Desktop {
                     now,
                 );
             }
-            Some(Action::Launcher) => self.scene.launcher = !self.scene.launcher,
+            Some(Action::Launcher) => {
+                let open = !self.scene.launcher;
+                self.scene.close_popups();
+                self.scene.launcher = open;
+            }
+            Some(Action::PowerMenu) => {
+                let open = !self.scene.power_menu;
+                self.scene.close_popups();
+                self.scene.power_menu = open;
+            }
+            Some(Action::ToggleMute) => {
+                self.scene.close_popups();
+                if let Some(audio) = status::toggle_mute() {
+                    let msg = if audio.muted {
+                        "Звук отключён".to_owned()
+                    } else {
+                        format!("Громкость: {}%", audio.percent)
+                    };
+                    self.scene.status.audio = Some(audio);
+                    self.scene.notify("Звук", msg, Urgency::Low, now);
+                }
+            }
             Some(Action::Terminal) => {
-                self.scene.launcher = false;
+                self.scene.close_popups();
                 if let Err(error) = launch_terminal() {
                     eprintln!("AmeDE: terminal: {error}");
                     self.scene.notify(
@@ -135,7 +160,7 @@ impl Desktop {
                 }
             }
             Some(Action::TestNotification) => {
-                self.scene.launcher = false;
+                self.scene.close_popups();
                 self.scene.notify(
                     "AmeDE",
                     "Система уведомлений работает (нажмите, чтобы скрыть)",
@@ -144,7 +169,7 @@ impl Desktop {
                 );
             }
             Some(Action::ToggleDnd) => {
-                self.scene.launcher = false;
+                self.scene.close_popups();
                 let enabled = self.scene.notifications.toggle_do_not_disturb();
                 if !enabled {
                     self.scene.notify(
@@ -156,16 +181,24 @@ impl Desktop {
                 }
             }
             Some(Action::Lock) => {
-                self.scene.launcher = false;
+                self.scene.close_popups();
                 self.scene.lock.lock(now);
+            }
+            Some(Action::SessionLogout) => {
+                self.scene.close_popups();
+                self.should_exit = true;
+                return;
+            }
+            Some(Action::SystemPower(power)) => {
+                self.handle_system_power(power, now);
             }
             Some(Action::DismissNotification(id)) => {
                 self.scene.notifications.dismiss(id);
             }
             Some(Action::UnlockButton) => {}
             None => {
-                if self.scene.launcher {
-                    self.scene.launcher = false;
+                if self.scene.launcher || self.scene.power_menu {
+                    self.scene.close_popups();
                     self.request_redraw();
                 }
                 return;
@@ -174,8 +207,59 @@ impl Desktop {
         self.request_redraw();
     }
 
+    fn handle_system_power(&mut self, power: PowerAction, now: Instant) {
+        match power {
+            PowerAction::Suspend => {
+                self.scene.close_popups();
+                self.scene.lock.lock(now);
+                if let Err(error) = run_system_power(power) {
+                    eprintln!("AmeDE: suspend: {error}");
+                    self.scene.notify(
+                        "Питание",
+                        "Не удалось перевести систему в режим сна",
+                        Urgency::Critical,
+                        now,
+                    );
+                }
+            }
+            PowerAction::Reboot | PowerAction::Shutdown => {
+                if self.scene.pending_power != Some(power) {
+                    self.scene.pending_power = Some(power);
+                    return;
+                }
+                self.scene.close_popups();
+                if let Err(error) = run_system_power(power) {
+                    eprintln!("AmeDE: power action failed: {error}");
+                    let label = match power {
+                        PowerAction::Reboot => "Не удалось выполнить перезагрузку",
+                        PowerAction::Shutdown => "Не удалось выключить систему",
+                        PowerAction::Suspend => unreachable!(),
+                    };
+                    self.scene.notify("Питание", label, Urgency::Critical, now);
+                }
+            }
+        }
+    }
+
+    fn handle_volume_step(&mut self, delta: i8, now: Instant) {
+        if let Some(audio) = status::adjust_volume(delta) {
+            let msg = if audio.muted {
+                format!("Громкость: {}% (без звука)", audio.percent)
+            } else {
+                format!("Громкость: {}%", audio.percent)
+            };
+            self.scene.status.audio = Some(audio);
+            self.scene.notify("Звук", msg, Urgency::Low, now);
+            self.request_redraw();
+        }
+    }
+
     fn handle_escape(&mut self) {
-        if self.scene.launcher {
+        if self.scene.power_menu {
+            self.scene.power_menu = false;
+            self.scene.pending_power = None;
+            self.request_redraw();
+        } else if self.scene.launcher {
             self.scene.launcher = false;
             self.request_redraw();
         } else if self.scene.notifications.dismiss_latest() {
@@ -314,6 +398,10 @@ impl ApplicationHandler for Desktop {
                     .as_ref()
                     .and_then(|v| v.action_at(self.pointer, &self.scene, now));
                 self.activate(action, now);
+                if self.should_exit {
+                    event_loop.exit();
+                    return;
+                }
                 if woke {
                     self.request_redraw();
                 }
@@ -347,6 +435,13 @@ impl ApplicationHandler for Desktop {
                         match event.logical_key.as_ref() {
                             Key::Named(NamedKey::Escape) => self.handle_escape(),
                             Key::Named(NamedKey::F2) => self.activate(Some(Action::Launcher), now),
+                            Key::Named(NamedKey::AudioVolumeMute) => {
+                                self.activate(Some(Action::ToggleMute), now)
+                            }
+                            Key::Named(NamedKey::AudioVolumeUp) => self.handle_volume_step(5, now),
+                            Key::Named(NamedKey::AudioVolumeDown) => {
+                                self.handle_volume_step(-5, now)
+                            }
                             Key::Character("1") => {
                                 self.activate(Some(Action::Theme(Theme::Amaterasu)), now)
                             }
@@ -364,13 +459,49 @@ impl ApplicationHandler for Desktop {
                             Key::Character("n" | "N") => {
                                 self.activate(Some(Action::TestNotification), now)
                             }
+                            Key::Character("q" | "Q") if self.scene.power_menu => {
+                                self.activate(Some(Action::SessionLogout), now)
+                            }
                             _ => {}
+                        }
+                        if self.should_exit {
+                            event_loop.exit();
                         }
                     }
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn run_system_power(action: PowerAction) -> std::io::Result<()> {
+    #[cfg(target_os = "freebsd")]
+    {
+        let (program, args): (&str, &[&str]) = match action {
+            PowerAction::Suspend => ("acpiconf", &["-s", "3"]),
+            PowerAction::Reboot => ("shutdown", &["-r", "now"]),
+            PowerAction::Shutdown => ("shutdown", &["-p", "now"]),
+        };
+        let status = Command::new(program)
+            .args(args)
+            .env_remove("AMEDE_LOCK_PASSCODE")
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "{program} exited with {status}"
+            )))
+        }
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = action;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "system power actions require FreeBSD",
+        ))
     }
 }
 
