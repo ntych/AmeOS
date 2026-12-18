@@ -1,0 +1,12 @@
+[package]
+name = "ame-null"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kmod)'] }
