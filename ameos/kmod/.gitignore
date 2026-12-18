@@ -1,0 +1,13 @@
+/target/
+/Cargo.lock
+*.o
+*.ko
+*.kld
+*.ko.full
+*.ko.debug
+bus_if.h
+device_if.h
+export_syms
+machine
+opt_*.h
+x86
