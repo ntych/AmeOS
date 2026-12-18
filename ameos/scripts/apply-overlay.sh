@@ -151,7 +151,7 @@ while IFS= read -r src; do
     # belong only to package-enabled desktop profiles.
     if [ "$with_packages" != yes ]; then
         case "$rel" in
-        etc/pkg/*|etc/xdg/wayfire/*|usr/local/bin/amede-session|usr/local/share/wayland-sessions/*)
+        etc/pkg/*|etc/xdg/wayfire/*|usr/local/bin/amede-session|usr/local/bin/ame-notify|usr/local/share/wayland-sessions/*)
             continue
             ;;
         esac

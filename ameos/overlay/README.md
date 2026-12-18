@@ -30,6 +30,7 @@ and filters desktop-only files based on the selected build profile.
 | `etc/pkg/AmeOS.conf` | `WITH_PACKAGES=yes` only | Official FreeBSD `pkg` repository configuration for desktop profiles |
 | `etc/xdg/wayfire/wayfire-amede.ini` | `WITH_PACKAGES=yes` only | System default Wayfire configuration launching AmeDE |
 | `usr/local/bin/amede-session` | `WITH_PACKAGES=yes` only | Wayfire/AmeDE Wayland session launcher (kept identical to `ameos/desktop/session/amede-session`) |
+| `usr/local/bin/ame-notify` | `WITH_PACKAGES=yes` only | Atomic CLI notifier for AmeDE's `amede-notify.d/` drop-in spool (kept identical to `ameos/scripts/ame-notify`) |
 | `usr/local/share/wayland-sessions/amede.desktop` | `WITH_PACKAGES=yes` only | XDG Wayland session entry for display managers |
 
 ## Applying the overlay

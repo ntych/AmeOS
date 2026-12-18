@@ -1,0 +1,93 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Publish a local desktop notification to AmeDE's atomic drop-in spool directory.
+#
+# Usage:
+#   ame-notify [-u|--urgency low|normal|critical] TITLE [BODY]
+#   ame-notify --help
+#
+# Writes a single sanitized notification line to a hidden dotfile inside
+# $XDG_RUNTIME_DIR/amede-notify.d (or $XDG_CONFIG_HOME/amede/notify.d, or
+# $HOME/.config/amede/notify.d) and atomically renames it to a visible .msg
+# file so AmeDE never observes a partially written batch.
+set -eu
+
+fail() { printf 'ame-notify: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    sed -n '3,/^set -eu/{ /^set -eu/d; s/^# \{0,1\}//; p; }' "$0"
+}
+
+sanitize_field() {
+    # Collapse newlines, carriage returns, and tabs into single spaces.
+    printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/  */ /g; s/^ //; s/ $//'
+}
+
+urgency=normal
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    -u|--urgency)
+        [ "$#" -ge 2 ] || fail "missing value for $1"
+        urgency=$2
+        shift 2
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    --)
+        shift
+        break
+        ;;
+    -*)
+        fail "unknown option: $1"
+        ;;
+    *)
+        break
+        ;;
+    esac
+done
+
+urgency=$(printf '%s' "$urgency" | tr '[:upper:]' '[:lower:]')
+case "$urgency" in
+low|normal|critical) ;;
+*) fail "invalid urgency '$urgency' (expected low, normal, or critical)" ;;
+esac
+
+[ "$#" -ge 1 ] || fail 'TITLE is required (see --help)'
+[ "$#" -le 2 ] || fail 'expected at most TITLE and BODY arguments'
+
+title=$(sanitize_field "$1" | tr '|' ' ' | sed 's/  */ /g; s/^ //; s/ $//')
+[ -n "$title" ] || fail 'TITLE must not be empty'
+body=
+if [ "$#" -eq 2 ]; then
+    body=$(sanitize_field "$2")
+fi
+
+# Match AmeDE's NotificationCenter::default_spool_dir() resolution order.
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    spool_dir="${XDG_RUNTIME_DIR%/}/amede-notify.d"
+elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    spool_dir="${XDG_CONFIG_HOME%/}/amede/notify.d"
+elif [ -n "${HOME:-}" ]; then
+    spool_dir="${HOME%/}/.config/amede/notify.d"
+else
+    fail 'cannot determine notification spool directory (set XDG_RUNTIME_DIR, XDG_CONFIG_HOME, or HOME)'
+fi
+
+[ ! -L "$spool_dir" ] || fail "refusing symlink spool directory: $spool_dir"
+mkdir -p "$spool_dir"
+chmod 700 "$spool_dir" 2>/dev/null || true
+
+stamp=$(date +%s 2>/dev/null || printf '0')
+tmp=$(mktemp "$spool_dir/.ame-notify.${stamp}.$$.XXXXXX")
+cleanup() { rm -f "$tmp"; }
+trap cleanup EXIT INT TERM
+
+printf '%s|%s|%s\n' "$urgency" "$title" "$body" > "$tmp"
+chmod 600 "$tmp" 2>/dev/null || true
+
+base=$(basename "$tmp")
+dest="$spool_dir/${base#.}.msg"
+mv "$tmp" "$dest"
+trap - EXIT INT TERM

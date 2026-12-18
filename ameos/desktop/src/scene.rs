@@ -2,6 +2,7 @@
 use crate::{
     lock::{IdleState, LockScreen},
     notifications::{close_button_rect, toast_rect, NotificationCenter, Urgency},
+    status::{StatusPoller, SystemStatus},
 };
 use ame_gfx::{Canvas, Color, Rect};
 use fontdue::{Font, FontSettings};
@@ -12,6 +13,7 @@ use std::{
 };
 
 const SPOOL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 pub fn pixel_count(width: u32, height: u32) -> Result<usize, &'static str> {
     width
@@ -59,6 +61,13 @@ pub const fn hex(value: u32) -> Color {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerAction {
+    Suspend,
+    Reboot,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Theme(Theme),
     Launcher,
@@ -66,6 +75,11 @@ pub enum Action {
     TestNotification,
     ToggleDnd,
     Lock,
+    ToggleMute,
+    PowerMenu,
+    SessionLogout,
+    SystemPower(PowerAction),
+    PopupSurface,
     DismissNotification(u64),
     UnlockButton,
 }
@@ -102,16 +116,37 @@ impl Layout {
         )
     }
 
+    fn power_button(self) -> Rect {
+        Rect::new(self.width - 82, 24, 52, 34)
+    }
+
     fn lock_button(self) -> Rect {
-        Rect::new(self.width - 118, 24, 88, 34)
+        Rect::new(self.width - 164, 24, 74, 34)
     }
 
     fn dnd_button(self) -> Rect {
-        Rect::new(self.width - 216, 24, 90, 34)
+        Rect::new(self.width - 258, 24, 86, 34)
+    }
+
+    fn status_button(self) -> Rect {
+        Rect::new(self.width - 434, 24, 168, 34)
+    }
+
+    fn clock_pill(self) -> Rect {
+        Rect::new(self.width / 2 - 38, 24, 76, 34)
     }
 
     fn theme_button(self, index: usize) -> Rect {
-        Rect::new(self.width - 517 + 97 * index as i32, 24, 91, 34)
+        Rect::new(160 + 96 * index as i32, 24, 90, 34)
+    }
+
+    fn power_menu(self) -> Rect {
+        Rect::new(self.width - 256, 74, 226, 260)
+    }
+
+    fn power_menu_item(self, index: i32) -> Rect {
+        let r = self.power_menu();
+        Rect::new(r.x + 10, r.y + 38 + index * 43, r.width - 20, 38)
     }
 
     fn dock_button(self, index: i32) -> Rect {
@@ -164,6 +199,24 @@ impl Layout {
                 .then_some(Action::UnlockButton);
         }
 
+        // Power & session dropdown sits above notifications and desktop chrome.
+        // Consume every hit inside its bounding rectangle so clicks on the
+        // header, padding, or row gaps never dismiss a toast underneath.
+        if scene.power_menu && self.rect(self.power_menu()).contains(px, py) {
+            for (idx, action) in [
+                (0, Action::Lock),
+                (1, Action::SessionLogout),
+                (2, Action::SystemPower(PowerAction::Suspend)),
+                (3, Action::SystemPower(PowerAction::Reboot)),
+                (4, Action::SystemPower(PowerAction::Shutdown)),
+            ] {
+                if self.rect(self.power_menu_item(idx)).contains(px, py) {
+                    return Some(action);
+                }
+            }
+            return Some(Action::PopupSurface);
+        }
+
         // Notification toasts sit above desktop chrome (clicking close or card dismisses).
         for (index, notif) in scene.notifications.visible().into_iter().enumerate() {
             let toast = toast_rect(self.width, index);
@@ -172,18 +225,25 @@ impl Layout {
             }
         }
 
+        if self.rect(self.power_button()).contains(px, py) {
+            return Some(Action::PowerMenu);
+        }
         if self.rect(self.lock_button()).contains(px, py) {
             return Some(Action::Lock);
         }
         if self.rect(self.dnd_button()).contains(px, py) {
             return Some(Action::ToggleDnd);
         }
+        if scene.status.current.audio.is_some() && self.rect(self.status_button()).contains(px, py)
+        {
+            return Some(Action::ToggleMute);
+        }
         for (index, theme) in Theme::ALL.into_iter().enumerate() {
             if self.rect(self.theme_button(index)).contains(px, py) {
                 return Some(Action::Theme(theme));
             }
         }
-        if scene.launcher {
+        if scene.launcher && self.rect(self.launcher()).contains(px, py) {
             if self.rect(self.launcher_item(0)).contains(px, py) {
                 return Some(Action::Terminal);
             }
@@ -193,6 +253,7 @@ impl Layout {
             if self.rect(self.launcher_item(2)).contains(px, py) {
                 return Some(Action::Lock);
             }
+            return Some(Action::PopupSurface);
         }
         if self.rect(self.dock_button(0)).contains(px, py) {
             Some(Action::Launcher)
@@ -207,8 +268,11 @@ impl Layout {
 pub struct Scene {
     pub theme: Theme,
     pub launcher: bool,
+    pub power_menu: bool,
+    pub pending_power: Option<PowerAction>,
     pub notifications: NotificationCenter,
     pub lock: LockScreen,
+    pub status: StatusPoller,
     spool_path: Option<PathBuf>,
     spool_dir: Option<PathBuf>,
     last_spool_poll: Instant,
@@ -227,8 +291,13 @@ impl Scene {
         Ok(Self {
             theme,
             launcher: false,
+            power_menu: false,
+            pending_power: None,
             notifications: NotificationCenter::new(),
             lock,
+            // Start empty and let background StatusPoller fill readings without
+            // blocking startup or the window event loop.
+            status: StatusPoller::new(SystemStatus::empty()),
             spool_path: NotificationCenter::default_spool_path(),
             spool_dir: NotificationCenter::default_spool_dir(),
             last_spool_poll: now,
@@ -246,8 +315,11 @@ impl Scene {
         Ok(Self {
             theme,
             launcher: false,
+            power_menu: false,
+            pending_power: None,
             notifications: NotificationCenter::new(),
             lock,
+            status: StatusPoller::new(SystemStatus::empty()),
             spool_path: None,
             spool_dir: None,
             last_spool_poll: now,
@@ -257,6 +329,12 @@ impl Scene {
             background: Vec::new(),
             background_key: None,
         })
+    }
+
+    pub fn close_popups(&mut self) {
+        self.launcher = false;
+        self.power_menu = false;
+        self.pending_power = None;
     }
 
     pub fn notify(
@@ -274,7 +352,7 @@ impl Scene {
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     pub fn check_overdue_lock(&mut self, now: Instant) -> bool {
         if self.lock.check_overdue_lock(now) {
-            self.launcher = false;
+            self.close_popups();
             return true;
         }
         false
@@ -309,7 +387,7 @@ impl Scene {
         let mut changed = false;
         if self.lock.tick(self.theme, now) {
             if self.lock.is_locked() {
-                self.launcher = false;
+                self.close_popups();
             }
             changed = true;
         }
@@ -319,12 +397,17 @@ impl Scene {
             changed = true;
         }
 
+        if !self.lock.is_locked() && self.status.tick(now, STATUS_POLL_INTERVAL) {
+            changed = true;
+        }
+
+        let minute = current_minute_bucket();
+        if minute != self.last_minute_bucket {
+            self.last_minute_bucket = minute;
+            changed = true;
+        }
+
         if self.lock.is_locked() {
-            let minute = current_minute_bucket();
-            if minute != self.last_minute_bucket {
-                self.last_minute_bucket = minute;
-                changed = true;
-            }
             let shift = self.lock.oled_shift(self.theme, now);
             if shift != self.last_oled_shift {
                 self.last_oled_shift = shift;
@@ -350,6 +433,15 @@ impl Scene {
 
         consider(self.notifications.next_expiry());
         consider(self.lock.next_deadline(self.theme, now));
+        if !self.lock.is_locked() {
+            consider(self.status.next_deadline(now, STATUS_POLL_INTERVAL));
+            let secs_now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let to_next_min = 60 - (secs_now % 60);
+            consider(now.checked_add(Duration::from_secs(to_next_min)));
+        }
         if self.spool_path.is_some() || self.spool_dir.is_some() {
             consider(self.last_spool_poll.checked_add(SPOOL_POLL_INTERVAL));
         }
@@ -432,6 +524,36 @@ impl Scene {
             );
         }
 
+        // Top bar center: live clock pill
+        let clock_rect = layout.clock_pill();
+        let (time_str, _) = self.lock.format_now();
+        frame.rounded(clock_rect, 8, Color::rgba(255, 255, 255, 16));
+        frame.text_centered(
+            clock_rect.x + clock_rect.width as i32 / 2,
+            clock_rect.y + 22,
+            14.0,
+            fg,
+            &time_str,
+        );
+
+        // Top bar right: system status pill (network / volume / battery)
+        if let Some(status_label) = self.status.current.compact_label() {
+            let status_rect = layout.status_button();
+            if hover == Some(Action::ToggleMute) {
+                frame.rounded(status_rect, 8, Color { a: 32, ..accent });
+            } else {
+                frame.rounded(status_rect, 8, Color::rgba(255, 255, 255, 12));
+            }
+            frame.text_clipped(
+                status_rect.x + 10,
+                status_rect.y + 22,
+                status_rect.width as i32 - 20,
+                11.5,
+                muted,
+                &status_label,
+            );
+        }
+
         // Top bar: DND / Notifications toggle pill
         let dnd_rect = layout.dnd_button();
         let dnd = self.notifications.do_not_disturb();
@@ -459,9 +581,9 @@ impl Scene {
             "Увед.".to_owned()
         };
         frame.text_clipped(
-            dnd_rect.x + 10,
+            dnd_rect.x + 8,
             dnd_rect.y + 22,
-            dnd_rect.width as i32 - 16,
+            dnd_rect.width as i32 - 14,
             12.0,
             if dnd { hex(0xffb1c8) } else { fg },
             &dnd_label,
@@ -473,16 +595,42 @@ impl Scene {
             frame.rounded(lock_rect, 8, Color { a: 40, ..accent });
         }
         frame.rounded(
-            Rect::new(lock_rect.x + 10, lock_rect.y + 15, 10, 9),
+            Rect::new(lock_rect.x + 8, lock_rect.y + 15, 10, 9),
             2,
             accent,
         );
         frame.rounded(
-            Rect::new(lock_rect.x + 12, lock_rect.y + 10, 6, 6),
+            Rect::new(lock_rect.x + 10, lock_rect.y + 10, 6, 6),
             3,
             accent,
         );
-        frame.text(lock_rect.x + 26, lock_rect.y + 22, 12.0, fg, "Замок");
+        frame.text(lock_rect.x + 23, lock_rect.y + 22, 12.0, fg, "Замок");
+
+        // Top bar: Power & Session menu pill
+        let pwr_rect = layout.power_button();
+        if self.power_menu || hover == Some(Action::PowerMenu) {
+            frame.rounded(
+                pwr_rect,
+                8,
+                Color {
+                    a: if self.power_menu { 60 } else { 36 },
+                    ..hex(0xff8fa3)
+                },
+            );
+        }
+        let pwr_cx = pwr_rect.x + pwr_rect.width as i32 / 2;
+        let pwr_cy = pwr_rect.y + pwr_rect.height as i32 / 2;
+        frame.rounded(Rect::new(pwr_cx - 8, pwr_cy - 8, 16, 16), 8, hex(0xff8fa3));
+        frame.rounded(
+            Rect::new(pwr_cx - 5, pwr_cy - 5, 10, 10),
+            5,
+            Color::rgba(18, 14, 28, 255),
+        );
+        frame.rect(
+            Rect::new(pwr_cx - 3, pwr_cy - 9, 6, 5),
+            Color::rgba(18, 14, 28, 255),
+        );
+        frame.rounded(Rect::new(pwr_cx - 1, pwr_cy - 10, 2, 8), 1, fg);
 
         // Bottom dock
         let left = layout.dock_button(0);
@@ -540,6 +688,11 @@ impl Scene {
             self.draw_notifications(&mut frame, layout, hover, fg, muted, accent);
         }
 
+        // Power & session dropdown menu (rendered above toasts while unlocked)
+        if self.power_menu && !self.lock.is_locked() {
+            self.draw_power_menu(&mut frame, layout, hover, fg, muted, accent, panel);
+        }
+
         // Idle dimming veil (especially important for OLED static chrome protection)
         if let IdleState::Dimmed { opacity } = idle_state {
             frame.fill_screen(Color::rgba(0, 0, 0, opacity));
@@ -551,6 +704,106 @@ impl Scene {
         }
 
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_power_menu(
+        &self,
+        frame: &mut Frame<'_>,
+        layout: Layout,
+        hover: Option<Action>,
+        fg: Color,
+        muted: Color,
+        accent: Color,
+        panel: Color,
+    ) {
+        let r = layout.power_menu();
+        frame.rounded(r, 14, panel);
+        frame.text(r.x + 16, r.y + 25, 14.0, muted, "Сеанс и питание");
+
+        let items = [
+            (0, Action::Lock, "Заблокировать", Some("L"), false),
+            (
+                1,
+                Action::SessionLogout,
+                "Завершить сеанс",
+                Some("Q"),
+                false,
+            ),
+            (
+                2,
+                Action::SystemPower(PowerAction::Suspend),
+                "Сон",
+                None,
+                false,
+            ),
+            (
+                3,
+                Action::SystemPower(PowerAction::Reboot),
+                if self.pending_power == Some(PowerAction::Reboot) {
+                    "Подтвердить перезагрузку?"
+                } else {
+                    "Перезагрузка"
+                },
+                None,
+                true,
+            ),
+            (
+                4,
+                Action::SystemPower(PowerAction::Shutdown),
+                if self.pending_power == Some(PowerAction::Shutdown) {
+                    "Подтвердить выключение?"
+                } else {
+                    "Выключение"
+                },
+                None,
+                true,
+            ),
+        ];
+
+        for (idx, action, label, shortcut, destructive) in items {
+            let item = layout.power_menu_item(idx);
+            let confirming = matches!(
+                action,
+                Action::SystemPower(p) if self.pending_power == Some(p)
+            );
+            let is_hovered = hover == Some(action);
+            if confirming || is_hovered {
+                let tint = if destructive { hex(0xff6b8b) } else { accent };
+                frame.rounded(
+                    item,
+                    8,
+                    Color {
+                        a: if confirming { 88 } else { 44 },
+                        ..tint
+                    },
+                );
+            }
+            let text_color = if confirming {
+                hex(0xffb1c8)
+            } else if destructive {
+                hex(0xff9bb0)
+            } else {
+                fg
+            };
+            frame.text_clipped(
+                item.x + 12,
+                item.y + 24,
+                item.width as i32 - 36,
+                13.5,
+                text_color,
+                label,
+            );
+            if let Some(key) = shortcut {
+                frame.text(
+                    item.x + item.width as i32 - 22,
+                    item.y + 24,
+                    12.5,
+                    accent,
+                    key,
+                );
+            }
+        }
     }
 
     fn draw_notifications(
@@ -977,6 +1230,19 @@ mod tests {
             Some(Action::UnlockButton)
         );
 
+        // Power menu items are blocked when locked and hittable when unlocked
+        scene.power_menu = true;
+        let logout_item = layout.power_menu_item(1);
+        assert_eq!(
+            layout.hit(
+                f64::from(logout_item.x + 15),
+                f64::from(logout_item.y + 15),
+                &scene,
+                now
+            ),
+            None
+        );
+
         // Once OLED-blanked, even the Unlock button area is not hittable
         let t_blank = now + Duration::from_secs(crate::lock::DEFAULT_OLED_BLANK_SECS + 5);
         let shift = scene.lock.oled_shift(Theme::Oled, t_blank);
@@ -989,6 +1255,30 @@ mod tests {
                 t_blank
             ),
             None
+        );
+
+        // Unlocked with power menu open -> clicking logout item yields SessionLogout,
+        // and clicking the power menu header/padding consumes the click instead of
+        // dismissing a notification toast underneath.
+        assert_eq!(scene.lock.submit(now), crate::lock::UnlockResult::Unlocked);
+        assert_eq!(
+            layout.hit(
+                f64::from(logout_item.x + 15),
+                f64::from(logout_item.y + 15),
+                &scene,
+                now
+            ),
+            Some(Action::SessionLogout)
+        );
+        let menu_rect = layout.power_menu();
+        assert_eq!(
+            layout.hit(
+                f64::from(menu_rect.x + 12),
+                f64::from(menu_rect.y + 12),
+                &scene,
+                now
+            ),
+            Some(Action::PopupSurface)
         );
     }
 

@@ -42,6 +42,8 @@ jobs:
           sh ameos/scripts/build-desktop.sh --plan
       - name: Check desktop package integration and bsdinstall hook
         run: node ameos/tests/desktop-packages.test.mjs
+      - name: Check ame-notify CLI and overlay parity
+        run: node ameos/tests/ame-notify.test.mjs
       - name: Check ame-loader rc.d script syntax
         run: sh -n ameos/overlay/etc/rc.d/ame-loader
       - name: Check ame-loader build script

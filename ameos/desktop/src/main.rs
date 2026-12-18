@@ -3,16 +3,18 @@ mod config;
 mod lock;
 mod notifications;
 mod scene;
+mod status;
 mod wallpaper;
 #[cfg(feature = "window")]
 mod window;
 
 use notifications::Urgency;
 use scene::{Scene, Theme};
+use status::SystemStatus;
 use std::{
     error::Error,
     fs::File,
-    io::BufWriter,
+    io::{self, BufRead, BufWriter, IsTerminal},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -29,6 +31,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut preview = None;
     let mut preview_notify = false;
     let mut preview_locked = false;
+    let mut preview_power = false;
+    let mut set_passcode = false;
+    let mut clear_passcode = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -44,18 +49,32 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             Some("--preview-notify") => preview_notify = true,
             Some("--preview-locked") => preview_locked = true,
+            Some("--preview-power") => preview_power = true,
+            Some("--set-passcode") => set_passcode = true,
+            Some("--clear-passcode") => clear_passcode = true,
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: amede [--theme amaterasu|sakura|oled] [--preview PATH.png] [--preview-notify] [--preview-locked]"
+                    "Usage: amede [--theme amaterasu|sakura|oled] [--preview PATH.png] [--preview-notify] [--preview-locked] [--preview-power]\n       amede --set-passcode | --clear-passcode"
                 );
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy()).into()),
         }
     }
+    if set_passcode && clear_passcode {
+        return Err("--set-passcode and --clear-passcode are mutually exclusive".into());
+    }
+    if set_passcode {
+        return run_set_passcode();
+    }
+    if clear_passcode {
+        return run_clear_passcode();
+    }
+
     let mut scene = Scene::new(theme)?;
     let now = Instant::now();
     if preview_notify {
+        scene.status.current = SystemStatus::sample(now);
         scene.notify("AmeOS", "Добро пожаловать в AmeDE", Urgency::Low, now);
         scene.notify(
             "Сеть",
@@ -70,6 +89,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             now,
         );
     }
+    if preview_power {
+        scene.status.current = SystemStatus::sample(now);
+        scene.power_menu = true;
+    }
     if preview_locked {
         scene.lock.lock(now);
     }
@@ -80,6 +103,125 @@ fn run() -> Result<(), Box<dyn Error>> {
     return window::run(scene);
     #[cfg(not(feature = "window"))]
     Err("this build requires --preview PATH.png".into())
+}
+
+fn run_set_passcode() -> Result<(), Box<dyn Error>> {
+    let path = lock::default_hash_path()
+        .ok_or("cannot determine lock.hash path (set XDG_CONFIG_HOME or HOME)")?;
+    let stdin = io::stdin();
+    let passcode = if stdin.is_terminal() {
+        let first = read_hidden_line("Введите новый код доступа: ")?;
+        let second = read_hidden_line("Повторите код доступа: ")?;
+        if first != second {
+            return Err("введённые коды доступа не совпадают".into());
+        }
+        first
+    } else {
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line)?;
+        trim_line_end(&line).to_owned()
+    };
+    lock::set_passcode_to(&path, &passcode)?;
+    println!("AmeDE: код доступа сохранён в {}", path.display());
+    if std::env::var_os("AMEDE_LOCK_PASSCODE").is_some_and(|v| !v.is_empty()) {
+        eprintln!(
+            "AmeDE: внимание — задана переменная AMEDE_LOCK_PASSCODE, она имеет приоритет над lock.hash"
+        );
+    }
+    Ok(())
+}
+
+fn run_clear_passcode() -> Result<(), Box<dyn Error>> {
+    let path = lock::default_hash_path()
+        .ok_or("cannot determine lock.hash path (set XDG_CONFIG_HOME or HOME)")?;
+    if lock::clear_passcode_at(&path)? {
+        println!("AmeDE: файл кода доступа удалён ({})", path.display());
+    } else {
+        println!("AmeDE: код доступа не был задан ({})", path.display());
+    }
+    if std::env::var_os("AMEDE_LOCK_PASSCODE").is_some_and(|v| !v.is_empty()) {
+        eprintln!(
+            "AmeDE: внимание — задана переменная AMEDE_LOCK_PASSCODE, она продолжит действовать до снятия"
+        );
+    }
+    Ok(())
+}
+
+fn trim_line_end(s: &str) -> &str {
+    s.trim_end_matches(['\r', '\n'])
+}
+
+#[cfg(unix)]
+struct EchoGuard {
+    saved_state: String,
+}
+
+#[cfg(unix)]
+impl EchoGuard {
+    fn disable() -> Result<Self, Box<dyn Error>> {
+        let saved = std::process::Command::new("stty")
+            .arg("-g")
+            .env_remove("AMEDE_LOCK_PASSCODE")
+            .output()
+            .map_err(|err| format!("failed to read terminal settings via stty: {err}"))?;
+        if !saved.status.success() {
+            return Err(
+                "cannot read terminal settings via stty; pipe passcode via stdin instead".into(),
+            );
+        }
+        let saved_state = String::from_utf8_lossy(&saved.stdout).trim().to_owned();
+        if saved_state.is_empty() {
+            return Err("empty terminal settings from stty -g".into());
+        }
+        let status = std::process::Command::new("stty")
+            .arg("-echo")
+            .env_remove("AMEDE_LOCK_PASSCODE")
+            .status()
+            .map_err(|err| format!("failed to disable terminal echo via stty: {err}"))?;
+        if !status.success() {
+            let _ = std::process::Command::new("stty")
+                .arg(&saved_state)
+                .env_remove("AMEDE_LOCK_PASSCODE")
+                .status();
+            return Err("cannot disable terminal echo; pipe passcode via stdin instead".into());
+        }
+        Ok(Self { saved_state })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("stty")
+            .arg(&self.saved_state)
+            .env_remove("AMEDE_LOCK_PASSCODE")
+            .status();
+    }
+}
+
+fn read_hidden_line(prompt: &str) -> Result<String, Box<dyn Error>> {
+    #[cfg(not(unix))]
+    {
+        let _ = prompt;
+        Err(
+            "interactive hidden passcode prompt requires a POSIX terminal; pipe passcode via stdin"
+                .into(),
+        )
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let mut stderr = io::stderr();
+        write!(stderr, "{prompt}")?;
+        stderr.flush()?;
+        let guard = EchoGuard::disable()?;
+        let mut line = String::new();
+        let read_res = io::stdin().lock().read_line(&mut line);
+        drop(guard);
+        let _ = writeln!(stderr);
+        read_res?;
+        Ok(trim_line_end(&line).to_owned())
+    }
 }
 
 fn save_preview(scene: &mut Scene, path: &Path, now: Instant) -> Result<(), Box<dyn Error>> {

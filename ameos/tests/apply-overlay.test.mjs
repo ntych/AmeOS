@@ -77,6 +77,7 @@ try {
     '# @PKG_ABI@\nAmeOS: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/@PKG_REPO_BRANCH@", enabled: yes }\n');
   write('ameos/overlay/etc/xdg/wayfire/wayfire-amede.ini', '[core]\nplugins = autostart\n');
   write('ameos/overlay/usr/local/bin/amede-session', '#!/bin/sh\nexec wayfire\n');
+  write('ameos/overlay/usr/local/bin/ame-notify', '#!/bin/sh\nexit 0\n');
   write('ameos/overlay/usr/local/share/wayland-sessions/amede.desktop', '[Desktop Entry]\nName=AmeDE\n');
   write('ameos/overlay/boot/loader.conf.local',
     'loader_menu_title="AmeOS @AMEOS_VERSION@"\n');
@@ -136,6 +137,7 @@ try {
     assert.doesNotMatch(result.stdout, /AmeOS\.conf/);
     assert.doesNotMatch(result.stdout, /wayfire-amede\.ini/);
     assert.doesNotMatch(result.stdout, /amede-session/);
+    assert.doesNotMatch(result.stdout, /ame-notify/);
     assert.doesNotMatch(result.stdout, /amede\.desktop/);
     // No files should have been written
     assert.equal(fs.readdirSync(d).length, 0);
@@ -158,6 +160,7 @@ try {
     assert.equal(fs.existsSync(path.join(d, 'etc/pkg/AmeOS.conf')), false);
     assert.equal(fs.existsSync(path.join(d, 'etc/xdg/wayfire/wayfire-amede.ini')), false);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/amede-session')), false);
+    assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-notify')), false);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/share/wayland-sessions/amede.desktop')), false);
     const loader = fs.readFileSync(path.join(d, 'boot/loader.conf.local'), 'utf8');
     assert.match(loader, /AmeOS 0\.2-b/);
@@ -178,6 +181,7 @@ try {
     assert.doesNotMatch(pkgConf, /@\w+@/);
     assert.equal(fs.existsSync(path.join(d, 'etc/xdg/wayfire/wayfire-amede.ini')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/amede-session')), true);
+    assert.equal(fs.existsSync(path.join(d, 'usr/local/bin/ame-notify')), true);
     assert.equal(fs.existsSync(path.join(d, 'usr/local/share/wayland-sessions/amede.desktop')), true);
   });
 
